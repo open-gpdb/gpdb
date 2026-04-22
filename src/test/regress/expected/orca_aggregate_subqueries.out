@@ -42,6 +42,18 @@ FROM o ORDER BY d,a;
  0 |   |          |     0 |         0
 (6 rows)
 
+-- HAVING with constant-false predicate on an empty grouping set must emit
+-- zero rows, not the default scalar-aggregate row.
+SELECT count(*) FROM i GROUP BY GROUPING SETS (()) HAVING false;
+ count 
+-------
+(0 rows)
+
+SELECT count(*) FROM i HAVING false;
+ count 
+-------
+(0 rows)
+
 -- Pull HAVING above the aggregate join. An absent input group supplies zero
 -- to COUNT, but a false or NULL HAVING removes the scalar row altogether.
 SELECT a, d,
