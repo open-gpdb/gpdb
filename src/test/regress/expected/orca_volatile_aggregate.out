@@ -44,24 +44,21 @@ SELECT d,(SELECT random_agg(b) FROM i WHERE c=o.d) FROM o;
 -- Quantified subqueries must retain the same execution boundary.
 EXPLAIN (COSTS OFF)
 SELECT d FROM o WHERE 0 <= ANY (SELECT random_agg(b) FROM i WHERE c=o.d);
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
+                             QUERY PLAN                             
+--------------------------------------------------------------------
  Result
    Filter: (SubPlan 1)
    ->  Gather Motion 3:1  (slice1; segments: 3)
          ->  Seq Scan on o
    SubPlan 1  (slice0)
-     ->  Result
+     ->  Aggregate
            ->  Result
-                 Filter: ((0)::double precision <= (random_agg(i.b)))
-                 ->  Aggregate
-                       ->  Result
-                             Filter: (i.c = o.d)
-                             ->  Materialize
-                                   ->  Gather Motion 3:1  (slice2; segments: 3)
-                                         ->  Seq Scan on i
+                 Filter: (i.c = o.d)
+                 ->  Materialize
+                       ->  Gather Motion 3:1  (slice2; segments: 3)
+                             ->  Seq Scan on i
  Optimizer: Pivotal Optimizer (GPORCA)
-(15 rows)
+(12 rows)
 
 EXPLAIN (COSTS OFF)
 SELECT d FROM o WHERE 0 <= ALL (SELECT random_agg(b) FROM i WHERE c=o.d);

@@ -26,9 +26,15 @@ SELECT a, d,
     (SELECT coalesce(sum(b),0) FROM i WHERE i.a=o.d HAVING count(*)<2) AS projected
 FROM o ORDER BY d,a;
 
+-- HAVING with constant-false predicate on an empty grouping set must emit
+-- zero rows, not the default scalar-aggregate row.
+SELECT count(*) FROM i GROUP BY GROUPING SETS (()) HAVING false;
+SELECT count(*) FROM i HAVING false;
+
 -- Pull HAVING above the aggregate join. An absent input group supplies zero
--- to COUNT, but a rejected HAVING removes the scalar row altogether.
+-- to COUNT, but a false or NULL HAVING removes the scalar row altogether.
 SELECT a, d,
+    (SELECT count(*) FROM i WHERE i.a=o.d HAVING NULL::bool) AS unknown,
     (SELECT count(*)+1 FROM i WHERE i.a=o.d HAVING count(*)<2) AS small_expr,
     (SELECT count(b) FROM i WHERE i.a=o.d HAVING count(b)<2) AS nonnull_count,
     (SELECT count(*) FROM i WHERE i.a=o.d HAVING count(*)<o.a) AS outer_limit

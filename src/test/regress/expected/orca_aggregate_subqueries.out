@@ -43,21 +43,34 @@ FROM o ORDER BY d,a;
  0 |   |          |     0 |         0
 (6 rows)
 
+-- HAVING with constant-false predicate on an empty grouping set must emit
+-- zero rows, not the default scalar-aggregate row.
+SELECT count(*) FROM i GROUP BY GROUPING SETS (()) HAVING false;
+ count 
+-------
+(0 rows)
+
+SELECT count(*) FROM i HAVING false;
+ count 
+-------
+(0 rows)
+
 -- Pull HAVING above the aggregate join. An absent input group supplies zero
--- to COUNT, but a rejected HAVING removes the scalar row altogether.
+-- to COUNT, but a false or NULL HAVING removes the scalar row altogether.
 SELECT a, d,
+    (SELECT count(*) FROM i WHERE i.a=o.d HAVING NULL::bool) AS unknown,
     (SELECT count(*)+1 FROM i WHERE i.a=o.d HAVING count(*)<2) AS small_expr,
     (SELECT count(b) FROM i WHERE i.a=o.d HAVING count(b)<2) AS nonnull_count,
     (SELECT count(*) FROM i WHERE i.a=o.d HAVING count(*)<o.a) AS outer_limit
 FROM o ORDER BY d,a;
- a | d | small_expr | nonnull_count | outer_limit 
----+---+------------+---------------+-------------
- 0 | 0 |          1 |             0 |            
-   | 0 |          1 |             0 |            
- 2 | 1 |            |               |            
- 1 | 2 |          2 |             0 |            
- 3 | 3 |          1 |             0 |           0
- 0 |   |          1 |             0 |            
+ a | d | unknown | small_expr | nonnull_count | outer_limit 
+---+---+---------+------------+---------------+-------------
+ 0 | 0 |         |          1 |             0 |            
+   | 0 |         |          1 |             0 |            
+ 2 | 1 |         |            |               |            
+ 1 | 2 |         |          2 |             0 |            
+ 3 | 3 |         |          1 |             0 |           0
+ 0 |   |         |          1 |             0 |            
 (6 rows)
 
 SELECT a,d FROM o WHERE
