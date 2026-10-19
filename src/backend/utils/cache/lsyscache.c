@@ -21,6 +21,7 @@
 #include "access/hash.h"
 #include "access/htup_details.h"
 #include "access/nbtree.h"
+#include "access/transam.h"
 #include "bootstrap/bootstrap.h"
 #include "catalog/heap.h"                   /* SystemAttributeDefinition() */
 #include "catalog/pg_aggregate.h"
@@ -3814,7 +3815,8 @@ aggregate_exists(Oid oid)
 	return SearchSysCacheExists(AGGFNOID, oid, 0, 0, 0);
 }
 
-// Get oid of aggregate with given name and argument type
+// Get oid of a built-in aggregate with the given name and argument type.
+// ORCA uses this identity to infer built-in aggregate semantics.
 Oid
 get_aggregate(const char *aggname, Oid oidType, int nargs)
 {
@@ -3832,6 +3834,12 @@ get_aggregate(const char *aggname, Oid oidType, int nargs)
 		HeapTuple htup = &catlist->members[i]->tuple;
 		Oid oidProc = HeapTupleGetOid(htup);
 		Form_pg_proc proctuple = (Form_pg_proc) GETSTRUCT(htup);
+
+		if (proctuple->pronamespace != PG_CATALOG_NAMESPACE ||
+			oidProc >= FirstNormalObjectId)
+		{
+			continue;
+		}
 
 		// skip functions with the wrong number of type of arguments
 		if (nargs != (int) proctuple->pronargs || oidType != proctuple->proargtypes.values[0])

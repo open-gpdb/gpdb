@@ -172,6 +172,8 @@ List *ExtractNodesExpression(Node *node, int node_tag,
 // intermediate result type of given aggregate
 Oid GetAggIntermediateResultType(Oid aggid);
 
+bool IsAggFinalFuncVolatile(Oid aggid);
+
 // replace Vars that reference JOIN outputs with references to the original
 // relation variables instead
 Query *FlattenJoinAliasVar(Query *query, gpos::ULONG query_level);

@@ -29,6 +29,7 @@
 #include "gpopt/utils/gpdbdefs.h"
 #include "naucrates/exception.h"
 extern "C" {
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_inherits_fn.h"
 #include "utils/memutils.h"
@@ -633,6 +634,24 @@ gpdb::FlattenJoinAliasVar(Query *query, gpos::ULONG query_level)
 	GP_WRAP_END;
 
 	return NULL;
+}
+
+bool
+gpdb::IsAggFinalFuncVolatile(Oid aggid)
+{
+	GP_WRAP_START;
+	{
+		HeapTuple agg_tuple = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(aggid));
+		if (!HeapTupleIsValid(agg_tuple))
+			elog(ERROR, "cache lookup failed for aggregate %u", aggid);
+
+		Oid final_func = ((Form_pg_aggregate) GETSTRUCT(agg_tuple))->aggfinalfn;
+		ReleaseSysCache(agg_tuple);
+		return OidIsValid(final_func) &&
+			   func_volatile(final_func) == PROVOLATILE_VOLATILE;
+	}
+	GP_WRAP_END;
+	return false;
 }
 
 bool
