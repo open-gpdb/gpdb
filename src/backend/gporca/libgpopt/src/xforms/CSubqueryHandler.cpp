@@ -2116,6 +2116,46 @@ CSubqueryHandler::FRemoveAnySubquery(CExpression *pexprOuter,
 		CScalarSubqueryAny::PopConvert(pexprSubquery->Pop())->Pcr();
 	COperator::EOperatorId eopidSubq = pexprSubquery->Pop()->Eopid();
 
+	if (fOuterRefsUnderInner && CUtils::FHasScalarAgg(pexprInner))
+	{
+		// IN/ANY reaches this handler, not FRemoveScalarSubquery. If the
+		// aggregate returns exactly one row, make a scalar comparison and
+		// reuse that handler's empty-input handling.
+		// For example, 0 IN (SELECT COUNT(*) FROM t WHERE false) is TRUE:
+		// COUNT returns one row containing 0 even though its input is empty.
+		// Do not skip HAVING here; it can remove that row.
+		if (FCanDecorrelateScalarAgg(pexprInner, PexprScalarGbAgg(pexprInner)))
+		{
+			// Reuse the original aggregate, not a QuantifiedToAgg helper.
+			pexprInner->AddRef();
+			CExpression *pexprScalarSubquery = GPOS_NEW(mp) CExpression(
+				mp,
+				GPOS_NEW(mp)
+					CScalarSubquery(mp, colref, false /*fGeneratedByExist*/,
+									false /*fGeneratedByQuantified*/),
+				pexprInner);
+			CExpression *pexprOuterScalar = (*pexprSubquery)[1];
+			pexprOuterScalar->AddRef();
+			IMDId *mdid_op = pScalarSubqAny->MdIdOp();
+			mdid_op->AddRef();
+			CExpression *pexprComparison = CUtils::PexprScalarCmp(
+				mp, pexprOuterScalar, pexprScalarSubquery,
+				*pScalarSubqAny->PstrOp(), mdid_op);
+			// Preserve NULL as a value until we evaluate the comparison.
+			BOOL fSuccess = FProcess(pexprOuter, pexprComparison, EsqctxtValue,
+									 ppexprNewOuter, ppexprResidualScalar);
+			pexprComparison->Release();
+			return fSuccess;
+		}
+
+		// HAVING, GROUP BY or LIMIT can remove the row. Then 0 IN (subquery)
+		// is FALSE, while 0 = (scalar subquery) is NULL. Keep the ANY form.
+		// Nested aggregates/subqueries also keep their original execution.
+		return FCreateCorrelatedApplyForExistOrQuant(
+			mp, pexprOuter, pexprSubquery, esqctxt, ppexprNewOuter,
+			ppexprResidualScalar);
+	}
+
 	// build subquery quantified comparison
 	CExpression *pexprResult = NULL;
 	CExpression *pexprPredicate =

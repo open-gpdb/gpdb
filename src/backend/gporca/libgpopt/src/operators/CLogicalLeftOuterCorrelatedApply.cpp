@@ -81,8 +81,12 @@ CLogicalLeftOuterCorrelatedApply::CLogicalLeftOuterCorrelatedApply(
 	  // discard the tuple 2 output from generate_series. Instead we want to
 	  // preserve it for a NULL match in the LOJ so that we correctly evaulate
 	  // subplan ALL_SUBLINK.
-	  m_allow_predicate_pushdown(COperator::EopScalarSubqueryAll !=
-								 eopidOriginSubq)
+	  // For ANY, 10 IN (SELECT NULL::int) is NULL; IN over no rows is FALSE.
+	  // A pushed-down filter would discard the NULL comparison before ANY
+	  // can see it.
+	  m_allow_predicate_pushdown(
+		  COperator::EopScalarSubqueryAll != eopidOriginSubq &&
+		  COperator::EopScalarSubqueryAny != eopidOriginSubq)
 {
 }
 
