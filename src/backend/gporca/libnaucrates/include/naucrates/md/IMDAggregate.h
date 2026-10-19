@@ -58,6 +58,8 @@ public:
 		// is aggregate hash capable
 		BOOL
 		IsHashAggCapable() const = 0;
+	// A volatile final function must not be shared between outer rows.
+	virtual BOOL IsFinalFuncVolatile() const = 0;
 };
 }  // namespace gpmd
 

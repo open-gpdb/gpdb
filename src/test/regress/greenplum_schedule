@@ -312,3 +312,6 @@ test: gp_check_files
 
 test: offloaded
 # end of tests
+
+test: orca_aggregate_subqueries
+test: orca_volatile_aggregate

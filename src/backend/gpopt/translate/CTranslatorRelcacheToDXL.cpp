@@ -1663,15 +1663,21 @@ CTranslatorRelcacheToDXL::RetrieveType(CMemoryPool *mp, IMDId *mdid)
 	BOOL is_composite_type = gpdb::IsCompositeType(oid_type);
 	BOOL is_text_related_type = gpdb::IsTextRelatedType(oid_type);
 
-	// get standard aggregates
+	// These IDs identify the MIN/MAX/SUM/AVG with known empty-input behavior.
+	// A user aggregate with the same name can return a different value, so
+	// record only the built-in aggregate IDs here.
 	CMDIdGPDB *mdid_min = GPOS_NEW(mp)
-		CMDIdGPDB(IMDId::EmdidGeneral, gpdb::GetAggregate("min", oid_type, 1));
+		CMDIdGPDB(IMDId::EmdidGeneral,
+				  gpdb::GetBuiltinAggregate("min", oid_type, 1));
 	CMDIdGPDB *mdid_max = GPOS_NEW(mp)
-		CMDIdGPDB(IMDId::EmdidGeneral, gpdb::GetAggregate("max", oid_type, 1));
+		CMDIdGPDB(IMDId::EmdidGeneral,
+				  gpdb::GetBuiltinAggregate("max", oid_type, 1));
 	CMDIdGPDB *mdid_avg = GPOS_NEW(mp)
-		CMDIdGPDB(IMDId::EmdidGeneral, gpdb::GetAggregate("avg", oid_type, 1));
+		CMDIdGPDB(IMDId::EmdidGeneral,
+				  gpdb::GetBuiltinAggregate("avg", oid_type, 1));
 	CMDIdGPDB *mdid_sum = GPOS_NEW(mp)
-		CMDIdGPDB(IMDId::EmdidGeneral, gpdb::GetAggregate("sum", oid_type, 1));
+		CMDIdGPDB(IMDId::EmdidGeneral,
+				  gpdb::GetBuiltinAggregate("sum", oid_type, 1));
 
 	// count aggregate is the same for all types
 	CMDIdGPDB *mdid_count =
@@ -2006,9 +2012,12 @@ CTranslatorRelcacheToDXL::RetrieveAgg(CMemoryPool *mp, IMDId *mdid)
 	BOOL is_hash_agg_capable =
 		!is_ordered && gpdb::IsAggPartialCapable(agg_oid);
 
+	// Include volatility from the aggregate's final function.
+	// Its arguments alone do not reveal side effects inside that function.
 	CMDAggregateGPDB *pmdagg = GPOS_NEW(mp) CMDAggregateGPDB(
 		mp, mdid, mdname, result_type_mdid, intermediate_result_type_mdid,
-		is_ordered, is_splittable, is_hash_agg_capable);
+		is_ordered, is_splittable, is_hash_agg_capable,
+		gpdb::IsAggFinalFuncVolatile(agg_oid));
 	return pmdagg;
 }
 

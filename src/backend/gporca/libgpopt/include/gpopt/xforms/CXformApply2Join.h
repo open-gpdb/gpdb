@@ -80,7 +80,14 @@ private:
 		TApply *popApply = TApply::PopConvert(pexprApply->Pop());
 		CColRefArray *colref_array = popApply->PdrgPcrInner();
 		GPOS_ASSERT(NULL != colref_array);
-		GPOS_ASSERT(1 == colref_array->Size());
+		// PexprScalarAggApply can expose multiple aggregate outputs and a match
+		// flag, with the scalar subquery result computed above the Apply.
+		// Preserve all these columns when creating a correlated Apply.
+		GPOS_ASSERT(0 < colref_array->Size());
+		GPOS_ASSERT(
+			1 == colref_array->Size() ||
+			(COperator::EopLogicalLeftOuterApply == popApply->Eopid() &&
+			 COperator::EopScalarSubquery == popApply->EopidOriginSubq()));
 
 		colref_array->AddRef();
 		COperator::EOperatorId eopidSubq = popApply->EopidOriginSubq();

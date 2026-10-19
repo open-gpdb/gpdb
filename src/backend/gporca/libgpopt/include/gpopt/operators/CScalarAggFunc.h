@@ -129,6 +129,9 @@ public:
 	// match function
 	BOOL Matches(COperator *pop) const;
 
+	virtual CFunctionProp *DeriveFunctionProperties(
+		CMemoryPool *mp, CExpressionHandle &exprhdl) const;
+
 	// sensitivity to order of inputs
 	BOOL
 	FInputOrderSensitive() const
