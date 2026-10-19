@@ -1341,7 +1341,8 @@ CTranslatorScalarToDXL::TranslateAggrefToDXL(
 	}
 
 	CMDIdGPDB *gp_percentile_agg_mdid = NULL;
-	// Fetch gp_percentile_agg's mdid only for supported ordered aggs
+	// Fetch gp_percentile_agg's mdid only for supported ordered aggs.
+	// These helpers belong to an extension, not the built-in catalog.
 	if (aggref->aggkind == 'o' && CUtils::FIsInbuiltOrderedAgg(agg_mdid))
 	{
 		OID gp_percentile_agg_oid =

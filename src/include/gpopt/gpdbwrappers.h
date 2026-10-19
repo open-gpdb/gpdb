@@ -172,6 +172,8 @@ List *ExtractNodesExpression(Node *node, int node_tag,
 // intermediate result type of given aggregate
 Oid GetAggIntermediateResultType(Oid aggid);
 
+bool IsAggFinalFuncVolatile(Oid aggid);
+
 // replace Vars that reference JOIN outputs with references to the original
 // relation variables instead
 Query *FlattenJoinAliasVar(Query *query, gpos::ULONG query_level);
@@ -182,8 +184,11 @@ bool IsOrderedAgg(Oid aggid);
 // does aggregate have a combine function (and serial/deserial functions, if needed)
 bool IsAggPartialCapable(Oid aggid);
 
-// intermediate result type of given aggregate
+// aggregate oid, including aggregates supplied by extensions
 Oid GetAggregate(const char *agg, Oid type_oid, int nargs);
+
+// built-in aggregate oid for type metadata
+Oid GetBuiltinAggregate(const char *agg, Oid type_oid, int nargs);
 
 // array type oid
 Oid GetArrayType(Oid typid);
