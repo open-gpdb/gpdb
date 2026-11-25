@@ -209,7 +209,7 @@ BufferedReadIo(
 			   bufferedRead->largeReadPosition,
 			   offset,
 			   bufferedRead->file,
-			   largeReadMemory,
+			   (void *) largeReadMemory,
 			   largeReadLen,
 			   actualLen,
 			   bufferedRead->largeReadLen,
