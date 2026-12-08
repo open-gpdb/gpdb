@@ -1783,6 +1783,7 @@ static bool
 shareinput_walker(Node *node, ShareInputContext *ctx)
 {
 	bool		recursive_down;
+	Plan	   *plan;
 	PlannerInfo *root = (PlannerInfo *) ctx->base.node;
 	PlannerGlobal *glob = root->glob;
 	SHAREINPUT_MUTATOR mutator = ctx->mutator;
@@ -1790,11 +1791,13 @@ shareinput_walker(Node *node, ShareInputContext *ctx)
 	if (node == NULL)
 		return false;
 
+	plan = is_plan_node(node) ? (Plan *) node : NULL;
+
 	/*
 	 * Always dig into non-plan nodes trying to find plan node. If plan node
 	 * found, call a mutator to decide should we dig more.
 	 */
-	if (is_plan_node(node))
+	if (plan != NULL)
 		recursive_down = (*mutator) (node, root, false);
 	else
 		recursive_down = true;
@@ -1806,10 +1809,15 @@ shareinput_walker(Node *node, ShareInputContext *ctx)
 		 * Save old values all at once to make it uniform and to avoid
 		 * copypaste. 'root' is already saved above.
 		 */
-		Plan	   *plan = (Plan *) node;
 		List	   *save_rtable = glob->share.curr_rtable;
-		Plan	   *save_lefttree = plan->lefttree;
-		Plan	   *save_righttree = plan->righttree;
+		Plan	   *save_lefttree = NULL;
+		Plan	   *save_righttree = NULL;
+
+		if (plan != NULL)
+		{
+			save_lefttree = plan->lefttree;
+			save_righttree = plan->righttree;
+		}
 
 		/*
 		 * The general comment to all SubPlan nodes. Before, we walked through
@@ -1921,11 +1929,14 @@ shareinput_walker(Node *node, ShareInputContext *ctx)
 		/* Restore all values which could be changed above */
 		ctx->base.node = (Node *) root;
 		glob->share.curr_rtable = save_rtable;
-		plan->lefttree = save_lefttree;
-		plan->righttree = save_righttree;
+		if (plan != NULL)
+		{
+			plan->lefttree = save_lefttree;
+			plan->righttree = save_righttree;
+		}
 	}
 
-	if (is_plan_node(node))
+	if (plan != NULL)
 		(*mutator) (node, root, true);
 
 	return false;
