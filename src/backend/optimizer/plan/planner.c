@@ -235,6 +235,7 @@ standard_planner(Query *parse, int cursorOptions, ParamListInfo boundParams)
 	 * has nothing to optimize, such as SELECTs with an empty range table.
 	 */
 	if (optimizer &&
+		!parse->usePostgresPlanner &&
 		GP_ROLE_DISPATCH == Gp_role &&
 		IS_QUERY_DISPATCHER() &&
 		(cursorOptions & CURSOR_OPT_PARALLEL_RETRIEVE) == 0 &&
