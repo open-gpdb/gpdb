@@ -28,6 +28,7 @@
 /* XLOG gives us high 4 bits */
 #define XLOG_SMGR_CREATE	0x10
 #define XLOG_SMGR_TRUNCATE	0x20
+#define XLOG_SMGR_CREATE_PDL	0x30
 
 typedef struct xl_smgr_create
 {
