@@ -2242,8 +2242,7 @@ aocs_begin_headerscan(Relation rel, int colno)
 	AOCSHeaderScanDesc hdesc;
 	AppendOnlyStorageAttributes ao_attr;
 	StdRdOptions **opts = RelationGetAttributeOptions(rel);
-	HeapTuple tp;
-	char * nspname;
+	char	   *nspname;
 
 	Assert(opts[colno]);
 
@@ -2260,17 +2259,9 @@ aocs_begin_headerscan(Relation rel, int colno)
 	ao_attr.safeFSWriteSize = 0;
 	hdesc = palloc(sizeof(AOCSHeaderScanDescData));
 
-	tp = SearchSysCache1(NAMESPACEOID, ObjectIdGetDatum(rel->rd_rel->relnamespace));
-
-	if (HeapTupleIsValid(tp))
-	{
-		Form_pg_namespace nsptup = (Form_pg_namespace) GETSTRUCT(tp);
-		nspname = pstrdup(NameStr(nsptup->nspname));
-		ReleaseSysCache(tp);
-	} else {
+	nspname = get_namespace_name(RelationGetNamespace(rel));
+	if (nspname == NULL)
 		elog(ERROR, "yezzey: failed to get namescape name of relation %s", rel->rd_rel->relname.data);
-	}
-
 
 	AppendOnlyStorageRead_Init(
 							   &hdesc->ao_read,
@@ -2362,6 +2353,7 @@ aocs_addcol_init(Relation rel,
 	for (i = 0; i < num_newcols; ++i, ++iattr)
 	{
 		Form_pg_attribute attr = rel->rd_att->attrs[iattr];
+		char	   *nspname;
 
 		initStringInfo(&titleBuf);
 		appendStringInfo(&titleBuf, "ALTER TABLE ADD COLUMN new segfile");
@@ -2370,20 +2362,10 @@ aocs_addcol_init(Relation rel,
 		ct = opts[iattr]->compresstype;
 		clvl = opts[iattr]->compresslevel;
 		blksz = opts[iattr]->blocksize;
-		HeapTuple tp;
-		char * nspname;
 
-		tp = SearchSysCache1(NAMESPACEOID, ObjectIdGetDatum(rel->rd_rel->relnamespace));
-
-		if (HeapTupleIsValid(tp))
-		{
-			Form_pg_namespace nsptup = (Form_pg_namespace) GETSTRUCT(tp);
-			nspname = pstrdup(NameStr(nsptup->nspname));
-			ReleaseSysCache(tp);
-		} else {
+		nspname = get_namespace_name(RelationGetNamespace(rel));
+		if (nspname == NULL)
 			elog(ERROR, "yezzey: failed to get namescape name of relation %s", rel->rd_rel->relname.data);
-		}
-
 
 		desc->dsw[i] = create_datumstreamwrite(ct, clvl, rel->rd_appendonly->checksum, 0, blksz /* safeFSWriteSize */ ,
 											   attr, nspname, RelationGetRelationName(rel),
