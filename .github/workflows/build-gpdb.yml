@@ -458,6 +458,12 @@ jobs:
             echo "All build artifacts verified successfully"
           } 2>&1 | tee -a build-logs/details/build-verification.log
 
+      - name: Run Greenplum unit tests
+        if: matrix.name == 'test'
+        run: |
+          su - gpadmin -c "cd '${GITHUB_WORKSPACE}' &&
+            LD_LIBRARY_PATH='${GITHUB_WORKSPACE}/debian/build/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}' make unittest-check"
+
       - name: Run Greenplum debian package build script
         env:
           GPDB_VERSION: ${{ github.ref_name }}
