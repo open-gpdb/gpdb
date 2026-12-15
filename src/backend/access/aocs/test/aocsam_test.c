@@ -4,9 +4,19 @@
 #include "cmockery.h"
 
 #include "postgres.h"
+#include "utils/builtins.h"
 #include "utils/memutils.h"
 
 #include "../aocsam.c"
+
+char *__wrap_get_namespace_name(Oid nspid);
+
+char *
+__wrap_get_namespace_name(Oid nspid)
+{
+	check_expected(nspid);
+	return pstrdup((const char *) mock());
+}
 
 /*
  * aocs_begin_headerscan()
@@ -28,6 +38,8 @@ test__aocs_begin_headerscan(void **state)
 	int nattr = 1;
 
 	reldata.rd_rel = &pgclass;
+	reldata.rd_id = InvalidOid;
+	pgclass.relnamespace = PG_PUBLIC_NAMESPACE;
 	reldata.rd_rel->relnatts = nattr;
 	reldata.rd_att = (TupleDesc) palloc(sizeof(struct tupleDesc));
 	reldata.rd_att->attrs =
@@ -42,9 +54,11 @@ test__aocs_begin_headerscan(void **state)
 	opts[0]->blocksize = 8192 * 5;
 
 
-	strncpy(&pgclass.relname.data[0], "mock_relation", 13);
+	namestrcpy(&pgclass.relname, "mock_relation");
 	expect_value(RelationGetAttributeOptions, rel, &reldata);
 	will_return(RelationGetAttributeOptions, opts);
+	expect_value(__wrap_get_namespace_name, nspid, PG_PUBLIC_NAMESPACE);
+	will_return(__wrap_get_namespace_name, "public");
 
 	/*
 	 * We used to mock AppendOnlyStorageRead_Init() here, however as the mocked
@@ -92,6 +106,9 @@ test__aocs_addcol_init(void **state)
 	expect_any(RelationGetAttributeOptions, rel);
 	will_return(RelationGetAttributeOptions, opts);
 
+	expect_value_count(__wrap_get_namespace_name, nspid, PG_PUBLIC_NAMESPACE, 2);
+	will_return_count(__wrap_get_namespace_name, "public", 2);
+
 	/* Two calls to create_datumstreamwrite() */
 	expect_string(create_datumstreamwrite, compName, "rle_type");
 	expect_string(create_datumstreamwrite, compName, "none");
@@ -104,13 +121,17 @@ test__aocs_addcol_init(void **state)
 	expect_value(create_datumstreamwrite, needsWAL, true);
 	expect_value(create_datumstreamwrite, needsWAL, true);
 	expect_any_count(create_datumstreamwrite, attr, 2);
+	expect_string_count(create_datumstreamwrite, relnamespace, "public", 2);
 	expect_any_count(create_datumstreamwrite, relname, 2);
+	expect_any_count(create_datumstreamwrite, reloid, 2);
 	expect_any_count(create_datumstreamwrite, title, 2);
 	will_return_count(create_datumstreamwrite, NULL, 2);
 
 	pgappendonly.checksum = true;
 	FormData_pg_class rel;
 	rel.relpersistence = RELPERSISTENCE_PERMANENT;
+	rel.relnamespace = PG_PUBLIC_NAMESPACE;
+	reldata.rd_id = InvalidOid;
 	reldata.rd_rel = &rel;
 	reldata.rd_rel->relnatts = 5;
 	reldata.rd_appendonly = &pgappendonly;

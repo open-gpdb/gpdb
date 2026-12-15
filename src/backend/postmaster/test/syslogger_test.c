@@ -12,7 +12,7 @@ static void
 test__open_alert_log_file__NonGucOpen(void **state)
 {
     gpperfmon_log_alert_level = GPPERFMON_LOG_ALERT_LEVEL_NONE;
-    open_alert_log_file();
+	open_alert_log_file(gp_perfmon_log_directory);
     assert_false(alert_log_level_opened);
 }
 
@@ -20,7 +20,7 @@ static void
 test__open_alert_log_file__NonMaster(void **state)
 {
     gpperfmon_log_alert_level = GPPERFMON_LOG_ALERT_LEVEL_WARNING;
-    open_alert_log_file();
+	open_alert_log_file(gp_perfmon_log_directory);
     assert_false(alert_log_level_opened);
 }
 
