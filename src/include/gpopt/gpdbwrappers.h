@@ -184,8 +184,8 @@ bool IsOrderedAgg(Oid aggid);
 // does aggregate have a combine function (and serial/deserial functions, if needed)
 bool IsAggPartialCapable(Oid aggid);
 
-// intermediate result type of given aggregate
-Oid GetAggregate(const char *agg, Oid type_oid, int nargs);
+// aggregate oid, optionally restricted to built-in aggregates
+Oid GetAggregate(const char *agg, Oid type_oid, int nargs, bool builtin_only);
 
 // array type oid
 Oid GetArrayType(Oid typid);

@@ -3815,10 +3815,11 @@ aggregate_exists(Oid oid)
 	return SearchSysCacheExists(AGGFNOID, oid, 0, 0, 0);
 }
 
-// Get oid of a built-in aggregate with the given name and argument type.
-// ORCA uses this identity to infer built-in aggregate semantics.
+// Get oid of an aggregate with the given name and argument type.
+// Restrict type-metadata lookups to built-ins, but allow extension aggregates
+// when looking up helpers such as gp_percentile_cont and gp_percentile_disc.
 Oid
-get_aggregate(const char *aggname, Oid oidType, int nargs)
+get_aggregate(const char *aggname, Oid oidType, int nargs, bool builtin_only)
 {
 	CatCList   *catlist;
 	int			i;
@@ -3835,8 +3836,9 @@ get_aggregate(const char *aggname, Oid oidType, int nargs)
 		Oid oidProc = HeapTupleGetOid(htup);
 		Form_pg_proc proctuple = (Form_pg_proc) GETSTRUCT(htup);
 
-		if (proctuple->pronamespace != PG_CATALOG_NAMESPACE ||
-			oidProc >= FirstNormalObjectId)
+		if (builtin_only &&
+			(proctuple->pronamespace != PG_CATALOG_NAMESPACE ||
+			 oidProc >= FirstNormalObjectId))
 		{
 			continue;
 		}

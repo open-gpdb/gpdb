@@ -1341,12 +1341,14 @@ CTranslatorScalarToDXL::TranslateAggrefToDXL(
 	}
 
 	CMDIdGPDB *gp_percentile_agg_mdid = NULL;
-	// Fetch gp_percentile_agg's mdid only for supported ordered aggs
+	// Fetch gp_percentile_agg's mdid only for supported ordered aggs.
+	// These helpers belong to an extension, not the built-in catalog.
 	if (aggref->aggkind == 'o' && CUtils::FIsInbuiltOrderedAgg(agg_mdid))
 	{
 		OID gp_percentile_agg_oid =
 			gpdb::GetAggregate(gp_percentile_agg_name,
-							   CMDIdGPDB::CastMdid(mdid_return_type)->Oid(), 4);
+							   CMDIdGPDB::CastMdid(mdid_return_type)->Oid(), 4,
+							   false /*builtin_only*/);
 		if (InvalidOid != gp_percentile_agg_oid)
 			gp_percentile_agg_mdid = GPOS_NEW(m_mp)
 				CMDIdGPDB(IMDId::EmdidGeneral, gp_percentile_agg_oid);

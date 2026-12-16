@@ -1663,15 +1663,19 @@ CTranslatorRelcacheToDXL::RetrieveType(CMemoryPool *mp, IMDId *mdid)
 	BOOL is_composite_type = gpdb::IsCompositeType(oid_type);
 	BOOL is_text_related_type = gpdb::IsTextRelatedType(oid_type);
 
-	// get standard aggregates
+	// get built-in aggregates only: user aggregates can have different semantics
 	CMDIdGPDB *mdid_min = GPOS_NEW(mp)
-		CMDIdGPDB(IMDId::EmdidGeneral, gpdb::GetAggregate("min", oid_type, 1));
+		CMDIdGPDB(IMDId::EmdidGeneral,
+				  gpdb::GetAggregate("min", oid_type, 1, true /*builtin_only*/));
 	CMDIdGPDB *mdid_max = GPOS_NEW(mp)
-		CMDIdGPDB(IMDId::EmdidGeneral, gpdb::GetAggregate("max", oid_type, 1));
+		CMDIdGPDB(IMDId::EmdidGeneral,
+				  gpdb::GetAggregate("max", oid_type, 1, true /*builtin_only*/));
 	CMDIdGPDB *mdid_avg = GPOS_NEW(mp)
-		CMDIdGPDB(IMDId::EmdidGeneral, gpdb::GetAggregate("avg", oid_type, 1));
+		CMDIdGPDB(IMDId::EmdidGeneral,
+				  gpdb::GetAggregate("avg", oid_type, 1, true /*builtin_only*/));
 	CMDIdGPDB *mdid_sum = GPOS_NEW(mp)
-		CMDIdGPDB(IMDId::EmdidGeneral, gpdb::GetAggregate("sum", oid_type, 1));
+		CMDIdGPDB(IMDId::EmdidGeneral,
+				  gpdb::GetAggregate("sum", oid_type, 1, true /*builtin_only*/));
 
 	// count aggregate is the same for all types
 	CMDIdGPDB *mdid_count =
