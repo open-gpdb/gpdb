@@ -1347,8 +1347,7 @@ CTranslatorScalarToDXL::TranslateAggrefToDXL(
 	{
 		OID gp_percentile_agg_oid =
 			gpdb::GetAggregate(gp_percentile_agg_name,
-							   CMDIdGPDB::CastMdid(mdid_return_type)->Oid(), 4,
-							   false /*builtin_only*/);
+							   CMDIdGPDB::CastMdid(mdid_return_type)->Oid(), 4);
 		if (InvalidOid != gp_percentile_agg_oid)
 			gp_percentile_agg_mdid = GPOS_NEW(m_mp)
 				CMDIdGPDB(IMDId::EmdidGeneral, gp_percentile_agg_oid);

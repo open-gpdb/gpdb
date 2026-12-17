@@ -1666,16 +1666,16 @@ CTranslatorRelcacheToDXL::RetrieveType(CMemoryPool *mp, IMDId *mdid)
 	// get built-in aggregates only: user aggregates can have different semantics
 	CMDIdGPDB *mdid_min = GPOS_NEW(mp)
 		CMDIdGPDB(IMDId::EmdidGeneral,
-				  gpdb::GetAggregate("min", oid_type, 1, true /*builtin_only*/));
+				  gpdb::GetBuiltinAggregate("min", oid_type, 1));
 	CMDIdGPDB *mdid_max = GPOS_NEW(mp)
 		CMDIdGPDB(IMDId::EmdidGeneral,
-				  gpdb::GetAggregate("max", oid_type, 1, true /*builtin_only*/));
+				  gpdb::GetBuiltinAggregate("max", oid_type, 1));
 	CMDIdGPDB *mdid_avg = GPOS_NEW(mp)
 		CMDIdGPDB(IMDId::EmdidGeneral,
-				  gpdb::GetAggregate("avg", oid_type, 1, true /*builtin_only*/));
+				  gpdb::GetBuiltinAggregate("avg", oid_type, 1));
 	CMDIdGPDB *mdid_sum = GPOS_NEW(mp)
 		CMDIdGPDB(IMDId::EmdidGeneral,
-				  gpdb::GetAggregate("sum", oid_type, 1, true /*builtin_only*/));
+				  gpdb::GetBuiltinAggregate("sum", oid_type, 1));
 
 	// count aggregate is the same for all types
 	CMDIdGPDB *mdid_count =

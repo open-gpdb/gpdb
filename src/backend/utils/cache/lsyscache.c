@@ -3815,11 +3815,9 @@ aggregate_exists(Oid oid)
 	return SearchSysCacheExists(AGGFNOID, oid, 0, 0, 0);
 }
 
-// Get oid of an aggregate with the given name and argument type.
-// Restrict type-metadata lookups to built-ins, but allow extension aggregates
-// when looking up helpers such as gp_percentile_cont and gp_percentile_disc.
-Oid
-get_aggregate(const char *aggname, Oid oidType, int nargs, bool builtin_only)
+// Shared implementation for general and built-in-only aggregate lookups.
+static Oid
+lookup_aggregate(const char *aggname, Oid oidType, int nargs, bool builtin_only)
 {
 	CatCList   *catlist;
 	int			i;
@@ -3859,6 +3857,20 @@ get_aggregate(const char *aggname, Oid oidType, int nargs, bool builtin_only)
 	ReleaseSysCacheList(catlist);
 
 	return oidResult;
+}
+
+// Get oid of an aggregate, including aggregates supplied by extensions.
+Oid
+get_aggregate(const char *aggname, Oid oidType, int nargs)
+{
+	return lookup_aggregate(aggname, oidType, nargs, false);
+}
+
+// Type metadata must not identify a same-named user aggregate as a built-in.
+Oid
+get_builtin_aggregate(const char *aggname, Oid oidType, int nargs)
+{
+	return lookup_aggregate(aggname, oidType, nargs, true);
 }
 
 /*
