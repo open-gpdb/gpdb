@@ -2,6 +2,7 @@
 -- evaluating its projections, HAVING, or the surrounding scalar expression.
 SET optimizer = on;
 SET optimizer_trace_fallback = on;
+SET optimizer_enable_orderedagg = on;
 CREATE SCHEMA agg_sq;
 SET search_path = agg_sq, public;
 CREATE TABLE o(a int, d int) DISTRIBUTED BY (d);
@@ -247,5 +248,6 @@ DROP FUNCTION throw_empty(int);
 DROP FUNCTION zero_final(int);
 RESET search_path;
 DROP SCHEMA agg_sq;
+RESET optimizer_enable_orderedagg;
 RESET optimizer_trace_fallback;
 RESET optimizer;

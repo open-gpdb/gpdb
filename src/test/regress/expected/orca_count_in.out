@@ -283,22 +283,23 @@ ANALYZE count_in_many_inner;
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM count_in_many_outer o
 WHERE a IN (SELECT count(*) FROM count_in_many_inner i WHERE i.a = o.d);
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
- Finalize Aggregate
+                                         QUERY PLAN                                         
+--------------------------------------------------------------------------------------------
+ Aggregate
    ->  Gather Motion 3:1  (slice1; segments: 3)
-         ->  Partial Aggregate
+         ->  Aggregate
                ->  Result
-                     Filter: (o.a = COALESCE((count(*)), '0'::bigint))
-                     ->  Hash Left Join
-                           Hash Cond: (o.d = i.a)
-                           ->  Seq Scan on count_in_many_outer o
-                           ->  Hash
-                                 ->  HashAggregate
-                                       Group Key: i.a
-                                       ->  Seq Scan on count_in_many_inner i
- Optimizer: GPORCA
-(13 rows)
+                     Filter: (count_in_many_outer.a = COALESCE((count()), '0'::bigint))
+                     ->  Result
+                           ->  Hash Left Join
+                                 Hash Cond: (count_in_many_outer.d = count_in_many_inner.a)
+                                 ->  Seq Scan on count_in_many_outer
+                                 ->  Hash
+                                       ->  HashAggregate
+                                             Group Key: count_in_many_inner.a
+                                             ->  Seq Scan on count_in_many_inner
+ Optimizer: Pivotal Optimizer (GPORCA)
+(14 rows)
 
 SELECT count(*) FROM count_in_many_outer o
 WHERE a IN (SELECT count(*) FROM count_in_many_inner i WHERE i.a = o.d);
