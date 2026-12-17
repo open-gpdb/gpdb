@@ -2,6 +2,7 @@
 -- evaluating its projections, HAVING, or the surrounding scalar expression.
 SET optimizer = on;
 SET optimizer_trace_fallback = on;
+SET optimizer_enable_orderedagg = on;
 CREATE SCHEMA agg_sq;
 SET search_path = agg_sq, public;
 CREATE TABLE o(a int, d int) DISTRIBUTED BY (d);
@@ -194,14 +195,14 @@ SELECT a, d,
     (SELECT cume_dist(5) WITHIN GROUP (ORDER BY b) FROM i WHERE i.a=o.d) AS cume,
     (SELECT sum_zero(b)+1 FROM i WHERE i.a=o.d) AS custom
 FROM o ORDER BY d,a;
- a | d | regr | rank |        cume        | custom 
----+---+------+------+--------------------+--------
- 0 | 0 |    0 |    1 |                  1 |      1
-   | 0 |    0 |    1 |                  1 |      1
- 2 | 1 |    2 |    1 | 0.3333333333333333 |     31
- 1 | 2 |    0 |    1 |                0.5 |      1
- 3 | 3 |    0 |    1 |                  1 |      1
- 0 |   |    0 |    1 |                  1 |      1
+ a | d | regr | rank |       cume        | custom 
+---+---+------+------+-------------------+--------
+ 0 | 0 |    0 |    1 |                 1 |      1
+   | 0 |    0 |    1 |                 1 |      1
+ 2 | 1 |    2 |    1 | 0.333333333333333 |     31
+ 1 | 2 |    0 |    1 |               0.5 |      1
+ 3 | 3 |    0 |    1 |                 1 |      1
+ 0 |   |    0 |    1 |                 1 |      1
 (6 rows)
 
 -- Projection expressions must not run for unrelated groups or an empty outer.
@@ -248,20 +249,21 @@ ANALYZE many_i;
 EXPLAIN (COSTS OFF)
 SELECT d FROM many_o o
 WHERE 1=(SELECT count(*) FROM many_i i WHERE i.a=o.d HAVING count(*)<10);
-                                                                                  QUERY PLAN                                                                                  
-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                       QUERY PLAN                                                                                        
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    ->  Result
-         Filter: (1 = CASE WHEN (true) THEN CASE WHEN ((count(*)) < 10) THEN (count(*)) ELSE NULL::bigint END WHEN ('0'::bigint < 10) THEN '0'::bigint ELSE NULL::bigint END)
+         Filter: (1 = CASE WHEN "outer".ColRef_0029 THEN CASE WHEN ((count()) < 10) THEN (count()) ELSE NULL::bigint END WHEN ('0'::bigint < 10) THEN '0'::bigint ELSE NULL::bigint END)
          ->  Hash Left Join
-               Hash Cond: (o.d = i.a)
-               ->  Seq Scan on many_o o
+               Hash Cond: (many_o.d = many_i.a)
+               ->  Seq Scan on many_o
                ->  Hash
-                     ->  HashAggregate
-                           Group Key: i.a
-                           ->  Seq Scan on many_i i
- Optimizer: GPORCA
-(11 rows)
+                     ->  Result
+                           ->  HashAggregate
+                                 Group Key: many_i.a
+                                 ->  Seq Scan on many_i
+ Optimizer: Pivotal Optimizer (GPORCA)
+(12 rows)
 
 SELECT count(*) FROM many_o o
 WHERE 10=(SELECT count(*) FROM many_i i WHERE i.a=o.d HAVING count(*)<11);
@@ -280,25 +282,27 @@ WHERE 0=(SELECT count(*) FROM many_i i WHERE i.a=o.d HAVING count(*)<10);
 EXPLAIN (COSTS OFF)
 SELECT d,(SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d)
 FROM many_o o;
-                        QUERY PLAN                        
-----------------------------------------------------------
+                              QUERY PLAN                              
+----------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
-   ->  Hash Left Join
-         Hash Cond: (o.d = i.a)
-         ->  Seq Scan on many_o o
-         ->  Hash
-               ->  HashAggregate
-                     Group Key: i.a
-                     ->  Seq Scan on many_i i
-         SubPlan 1
+   ->  Result
+         ->  Hash Left Join
+               Hash Cond: (many_o.d = many_i.a)
+               ->  Seq Scan on many_o
+               ->  Hash
+                     ->  Result
+                           ->  HashAggregate
+                                 Group Key: many_i.a
+                                 ->  Seq Scan on many_i
+         SubPlan 1  (slice1; segments: 3)
            ->  Result
                  ->  Result
-                       One-Time Filter: ((true) IS NULL)
+                       One-Time Filter: ("outer".ColRef_0031 IS NULL)
                        ->  Aggregate
                              ->  Result
                                    One-Time Filter: false
- Optimizer: GPORCA
-(16 rows)
+ Optimizer: Pivotal Optimizer (GPORCA)
+(18 rows)
 
 SELECT count(*) AS rows, sum(v) AS total FROM (
     SELECT (SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d) AS v
@@ -406,26 +410,28 @@ FROM o ORDER BY d,a;
 EXPLAIN (COSTS OFF)
 SELECT d FROM many_o o
 WHERE 1 IN (SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d);
-                                                QUERY PLAN                                                
-----------------------------------------------------------------------------------------------------------
+                                                         QUERY PLAN                                                         
+----------------------------------------------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    ->  Result
-         Filter: (1 = CASE WHEN (true) THEN (COALESCE((sum(i.b)), '0'::bigint) + 1) ELSE (SubPlan 1) END)
+         Filter: (1 = CASE WHEN "outer".ColRef_0030 THEN (COALESCE((sum(many_i.b)), '0'::bigint) + 1) ELSE (SubPlan 1) END)
          ->  Hash Left Join
-               Hash Cond: (o.d = i.a)
-               ->  Seq Scan on many_o o
+               Hash Cond: (many_o.d = many_i.a)
+               ->  Seq Scan on many_o
                ->  Hash
-                     ->  HashAggregate
-                           Group Key: i.a
-                           ->  Seq Scan on many_i i
-         SubPlan 1
+                     ->  Result
+                           ->  HashAggregate
+                                 Group Key: many_i.a
+                                 ->  Seq Scan on many_i
+         SubPlan 1  (slice1; segments: 3)
            ->  Result
-                 One-Time Filter: ((true) IS NULL)
-                 ->  Aggregate
-                       ->  Result
-                             One-Time Filter: false
- Optimizer: GPORCA
-(17 rows)
+                 ->  Result
+                       One-Time Filter: ("outer".ColRef_0030 IS NULL)
+                       ->  Aggregate
+                             ->  Result
+                                   One-Time Filter: false
+ Optimizer: Pivotal Optimizer (GPORCA)
+(19 rows)
 
 SELECT count(*) FROM many_o o
 WHERE 1 IN (SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d);
@@ -566,30 +572,31 @@ ANALYZE k;
 EXPLAIN (COSTS OFF)
 SELECT d,(SELECT count(*) FROM i WHERE i.a=o.d
           HAVING count(*)>(SELECT max(x) FROM k)) AS v FROM o ORDER BY d;
-                                   QUERY PLAN                                   
---------------------------------------------------------------------------------
+                                      QUERY PLAN                                      
+--------------------------------------------------------------------------------------
  Sort
    Sort Key: o.d
    ->  Result
          ->  Gather Motion 3:1  (slice1; segments: 3)
                ->  Seq Scan on o
-         SubPlan 2
+         SubPlan 2  (slice0)
            ->  Result
-                 Filter: ((count(*)) > (SubPlan 1))
-                 ->  Aggregate
-                       ->  Result
-                             Filter: (i.a = o.d)
-                             ->  Materialize
-                                   ->  Gather Motion 3:1  (slice2; segments: 3)
-                                         ->  Seq Scan on i
-                 SubPlan 1
-                   ->  Materialize
-                         ->  Finalize Aggregate
-                               ->  Gather Motion 3:1  (slice3; segments: 3)
-                                     ->  Partial Aggregate
-                                           ->  Seq Scan on k
- Optimizer: GPORCA
-(21 rows)
+                 ->  Result
+                       Filter: ((count()) > (SubPlan 1))
+                       ->  Aggregate
+                             ->  Result
+                                   Filter: (i.a = o.d)
+                                   ->  Materialize
+                                         ->  Gather Motion 3:1  (slice2; segments: 3)
+                                               ->  Seq Scan on i
+                       SubPlan 1  (slice0)
+                         ->  Materialize
+                               ->  Aggregate
+                                     ->  Gather Motion 3:1  (slice3; segments: 3)
+                                           ->  Aggregate
+                                                 ->  Seq Scan on k
+ Optimizer: Pivotal Optimizer (GPORCA)
+(22 rows)
 
 SELECT d,(SELECT count(*) FROM i WHERE i.a=o.d
           HAVING count(*)>(SELECT max(x) FROM k)) AS v FROM o ORDER BY d;
@@ -610,5 +617,6 @@ DROP FUNCTION throw_empty(int);
 DROP FUNCTION zero_final(int);
 RESET search_path;
 DROP SCHEMA agg_sq;
+RESET optimizer_enable_orderedagg;
 RESET optimizer_trace_fallback;
 RESET optimizer;
