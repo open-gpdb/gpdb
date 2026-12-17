@@ -29,6 +29,7 @@
 #include "gpopt/utils/gpdbdefs.h"
 #include "naucrates/exception.h"
 extern "C" {
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_inherits_fn.h"
 #include "utils/memutils.h"
@@ -636,6 +637,24 @@ gpdb::FlattenJoinAliasVar(Query *query, gpos::ULONG query_level)
 }
 
 bool
+gpdb::IsAggFinalFuncVolatile(Oid aggid)
+{
+	GP_WRAP_START;
+	{
+		HeapTuple agg_tuple = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(aggid));
+		if (!HeapTupleIsValid(agg_tuple))
+			elog(ERROR, "cache lookup failed for aggregate %u", aggid);
+
+		Oid final_func = ((Form_pg_aggregate) GETSTRUCT(agg_tuple))->aggfinalfn;
+		ReleaseSysCache(agg_tuple);
+		return OidIsValid(final_func) &&
+			   func_volatile(final_func) == PROVOLATILE_VOLATILE;
+	}
+	GP_WRAP_END;
+	return false;
+}
+
+bool
 gpdb::IsOrderedAgg(Oid aggid)
 {
 	GP_WRAP_START;
@@ -666,6 +685,18 @@ gpdb::GetAggregate(const char *agg, Oid type_oid, int nargs)
 	{
 		/* catalog tables: pg_aggregate */
 		return get_aggregate(agg, type_oid, nargs);
+	}
+	GP_WRAP_END;
+	return 0;
+}
+
+Oid
+gpdb::GetBuiltinAggregate(const char *agg, Oid type_oid, int nargs)
+{
+	GP_WRAP_START;
+	{
+		/* catalog tables: pg_aggregate */
+		return get_builtin_aggregate(agg, type_oid, nargs);
 	}
 	GP_WRAP_END;
 	return 0;
