@@ -123,6 +123,7 @@ static void vac_truncate_clog(TransactionId frozenXID,
 							  MultiXactId minMulti,
 							  TransactionId lastSaneFrozenXid,
 							  MultiXactId lastSaneMinMulti);
+static bool vacuum_has_bitmap_index(Relation relation);
 static bool vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 		   bool for_wraparound);
 static void scan_index(Relation indrel, Relation aorel, bool check_stats, int elevel);
@@ -662,6 +663,7 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 	Relation			onerel;
 	LockRelId			onerelid;
 	MemoryContext oldcontext;
+	bool			skip_locked;
 
 	oldcontext = MemoryContextSwitchTo(vac_context);
 
@@ -713,7 +715,9 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 	 * There's a race condition here: the rel may have gone away since the
 	 * last time we saw it.  If so, we don't need to vacuum it.
 	 */
-	onerel = try_relation_open(relid, lmode, false /* dontwait */);
+	skip_locked = (vacstmt->options & VACOPT_NOWAIT) &&
+		Gp_role != GP_ROLE_EXECUTE && !IsAutoVacuumWorkerProcess();
+	onerel = try_relation_open(relid, lmode, skip_locked);
 	if (!onerel)
 	{
 		PopActiveSnapshot();
@@ -721,6 +725,10 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 		return;
 	}
 	SIMPLE_FAULT_INJECTOR("vacuum_hold_lock");
+	/* The coordinator has already selected the relation for this dispatch. */
+	if (Gp_role == GP_ROLE_EXECUTE)
+		vacstmt->options &= ~VACOPT_NOWAIT;
+
 	/*
 	 * Check permissions.
 	 *
@@ -786,6 +794,21 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 	 * VACUUM.)
 	 */
 	if (isOtherTempNamespace(RelationGetNamespace(onerel)))
+	{
+		relation_close(onerel, lmode);
+		PopActiveSnapshot();
+		CommitTransactionCommand();
+		return;
+	}
+
+	/*
+	 * Bitmap index maintenance needs a ShareLock before work starts.
+	 * Keep it until the end of this transaction. Later AO phases use
+	 * the regular vacuum locking rules.
+	 */
+	if (skip_locked && Gp_role == GP_ROLE_DISPATCH &&
+		lmode != AccessExclusiveLock && vacuum_has_bitmap_index(onerel) &&
+		!ConditionalLockRelation(onerel, ShareLock))
 	{
 		relation_close(onerel, lmode);
 		PopActiveSnapshot();
@@ -1118,6 +1141,18 @@ get_rel_oids(Oid relid, VacuumStmt *vacstmt, int stmttype)
 			 * and then.
 			 */
 			relid = RangeVarGetRelid(vacstmt->relation, NoLock, false);
+
+			/*
+			 * For SKIP_LOCKED, expand partitions only on the coordinator so
+			 * executors never touch partitions that the coordinator skipped.
+			 */
+			if (Gp_role == GP_ROLE_EXECUTE && (vacstmt->options & VACOPT_NOWAIT))
+			{
+				oldcontext = MemoryContextSwitchTo(vac_context);
+				oid_list = list_make1_oid(relid);
+				MemoryContextSwitchTo(oldcontext);
+				return oid_list;
+			}
 
 			if (rel_is_partitioned(relid))
 			{
@@ -2300,6 +2335,11 @@ vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 	int			save_nestlevel;
 	MemoryContext oldcontext;
 	bool		dispatch;
+	int			aux_options = vacstmt->options;
+
+	/* Manual SKIP_LOCKED applies only to the base relation. */
+	if (!IsAutoVacuumWorkerProcess())
+		aux_options &= ~VACOPT_NOWAIT;
 
 	if (Gp_role == GP_ROLE_DISPATCH && onerel)
 		dispatch = true;
@@ -2426,37 +2466,11 @@ vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 	save_nestlevel = NewGUCNestLevel();
 
 	/*
-	 * If we are in the dispatch mode, dispatch this modified
-	 * vacuum statement to QEs, and wait for them to finish.
+	 * Bitmap index maintenance may reindex the table. Take ShareLock to
+	 * prevent deadlocks with concurrent inserts (MPP-5960).
 	 */
-	if (Gp_role == GP_ROLE_DISPATCH)
-	{
-		int 		i, nindexes;
-		bool 		has_bitmap = false;
-		Relation   *i_rel = NULL;
-
-		vac_open_indexes(onerel, AccessShareLock, &nindexes, &i_rel);
-		if (i_rel != NULL)
-		{
-			for (i = 0; i < nindexes; i++)
-			{
-				if (RelationIsBitmapIndex(i_rel[i]))
-				{
-					has_bitmap = true;
-					break;
-				}
-			}
-		}
-		vac_close_indexes(nindexes, i_rel, AccessShareLock);
-
-		/*
-		 * We have to acquire a ShareLock for the relation which has bitmap
-		 * indexes, since reindex is used later. Otherwise, concurrent
-		 * vacuum and inserts may cause deadlock. MPP-5960
-		 */
-		if (has_bitmap)
-			LockRelation(onerel, ShareLock);
-	}
+	if (Gp_role == GP_ROLE_DISPATCH && vacuum_has_bitmap_index(onerel))
+		LockRelation(onerel, ShareLock);
 
 	/*
 	 * Do the actual work --- either FULL or "lazy" vacuum
@@ -2504,7 +2518,7 @@ vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 		if (toast_relid != InvalidOid && toast_rangevar != NULL)
 		{
 			VacuumStmt *vacstmt_toast = makeNode(VacuumStmt);
-			vacstmt_toast->options = vacstmt->options;
+			vacstmt_toast->options = aux_options;
 			vacstmt_toast->freeze_min_age = vacstmt->freeze_min_age;
 			vacstmt_toast->freeze_table_age = vacstmt->freeze_table_age;
 			vacstmt_toast->skip_twophase = vacstmt->skip_twophase;
@@ -2529,7 +2543,7 @@ vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 		  vacstmt->appendonly_phase == AOVAC_PREPARE))
 	{
 		VacuumStmt *vacstmt_ao_aux = makeNode(VacuumStmt);
-		vacstmt_ao_aux->options = vacstmt->options;
+		vacstmt_ao_aux->options = aux_options;
 		vacstmt_ao_aux->freeze_min_age = vacstmt->freeze_min_age;
 		vacstmt_ao_aux->freeze_table_age = vacstmt->freeze_table_age;
 
@@ -2870,6 +2884,30 @@ appendonly_tid_reaped(ItemPointer itemptr, void *state)
 	int segno = AOTupleIdGet_segmentFileNum((AOTupleId *)itemptr);
 
 	return bms_is_member(segno, dead_segs);
+}
+
+/*
+ * Check whether any vacuumable index requires a stronger table lock.
+ */
+static bool
+vacuum_has_bitmap_index(Relation relation)
+{
+	int			nindexes;
+	Relation   *indexes;
+	bool		has_bitmap = false;
+
+	vac_open_indexes(relation, AccessShareLock, &nindexes, &indexes);
+	for (int i = 0; i < nindexes; i++)
+	{
+		if (RelationIsBitmapIndex(indexes[i]))
+		{
+			has_bitmap = true;
+			break;
+		}
+	}
+	vac_close_indexes(nindexes, indexes, AccessShareLock);
+
+	return has_bitmap;
 }
 
 /*
