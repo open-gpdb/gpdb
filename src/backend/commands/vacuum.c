@@ -39,6 +39,7 @@
 #include "access/aocs_compaction.h"
 #include "catalog/catalog.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_am.h"
 #include "catalog/pg_appendonly_fn.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_index.h"
@@ -123,8 +124,9 @@ static void vac_truncate_clog(TransactionId frozenXID,
 							  MultiXactId minMulti,
 							  TransactionId lastSaneFrozenXid,
 							  MultiXactId lastSaneMinMulti);
+static bool vacuum_has_bitmap_index(Relation relation);
 static bool vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
-		   bool for_wraparound);
+		   bool for_wraparound, bool bitmap_lock_checked);
 static void scan_index(Relation indrel, Relation aorel, bool check_stats, int elevel);
 static bool appendonly_tid_reaped(ItemPointer itemptr, void *state);
 static void dispatchVacuum(VacuumStmt *vacstmt, VacuumStatsContext *ctx);
@@ -138,7 +140,7 @@ vacuum_rel_ao_phase(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lm
 					bool for_wraparound,
 					List *compaction_insert_segno,
 					List *compaction_segno,
-					AOVacuumPhase phase);
+					AOVacuumPhase phase, bool bitmap_lock_checked);
 
 static void
 vacuum_combine_stats(VacuumStatsContext *stats_context,
@@ -181,26 +183,21 @@ vacuum(VacuumStmt *vacstmt, Oid relid, bool do_toast,
 				use_own_xacts;
 	List	   *vacuum_relations = NIL;
 	List	   *analyze_relations = NIL;
-	HeapTuple	proctup;
 
 	if ((vacstmt->options & VACOPT_VACUUM) &&
 		(vacstmt->options & VACOPT_ROOTONLY))
 		ereport(ERROR,
 				(errcode(ERRCODE_SYNTAX_ERROR),
 				 errmsg("ROOTPARTITION option cannot be used together with VACUUM, try ANALYZE ROOTPARTITION")));
-	if (vacstmt->options & VACOPT_NOWAIT)
-	{
-		proctup = SearchSysCache1(PROCOID, ObjectIdGetDatum(7214));
-		if (!HeapTupleIsValid(proctup)){
-			ereport(ERROR,
+	/* Only SKIP_LOCKED ANALYZE needs the extension's sampling function. */
+	if ((vacstmt->options & (VACOPT_NOWAIT | VACOPT_ANALYZE)) ==
+		(VACOPT_NOWAIT | VACOPT_ANALYZE) &&
+		!SearchSysCacheExists1(PROCOID, ObjectIdGetDatum(7214)))
+		ereport(ERROR,
 				(errcode(ERRCODE_SYNTAX_ERROR),
 				 errmsg("skip_locked is impossible without gp_aux_catalog"),
 				 errdetail("create and upgrade extension gp_aux_catalog to version 1.1")));
-			elog(ERROR, "cache lookup failed for function %u", 7214);
-		}
-		ReleaseSysCache(proctup);
-	}
-	
+
 	static bool in_vacuum = false;
 
 	/* sanity checks on options */
@@ -662,6 +659,8 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 	Relation			onerel;
 	LockRelId			onerelid;
 	MemoryContext oldcontext;
+	bool			skip_locked;
+	bool			bitmap_lock_checked;
 
 	oldcontext = MemoryContextSwitchTo(vac_context);
 
@@ -713,7 +712,9 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 	 * There's a race condition here: the rel may have gone away since the
 	 * last time we saw it.  If so, we don't need to vacuum it.
 	 */
-	onerel = try_relation_open(relid, lmode, false /* dontwait */);
+	skip_locked = (vacstmt->options & VACOPT_NOWAIT) &&
+		Gp_role != GP_ROLE_EXECUTE && !IsAutoVacuumWorkerProcess();
+	onerel = try_relation_open(relid, lmode, skip_locked);
 	if (!onerel)
 	{
 		PopActiveSnapshot();
@@ -721,6 +722,10 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 		return;
 	}
 	SIMPLE_FAULT_INJECTOR("vacuum_hold_lock");
+	/* The coordinator has already selected the relation for this dispatch. */
+	if (Gp_role == GP_ROLE_EXECUTE)
+		vacstmt->options &= ~VACOPT_NOWAIT;
+
 	/*
 	 * Check permissions.
 	 *
@@ -794,6 +799,22 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 	}
 
 	/*
+	 * Bitmap index maintenance needs a ShareLock before work starts.
+	 * Keep it until the end of this transaction. Later AO phases use
+	 * the regular vacuum locking rules.
+	 */
+	bitmap_lock_checked = skip_locked && Gp_role == GP_ROLE_DISPATCH;
+	if (bitmap_lock_checked && lmode != AccessExclusiveLock &&
+		vacuum_has_bitmap_index(onerel) &&
+		!ConditionalLockRelation(onerel, ShareLock))
+	{
+		relation_close(onerel, lmode);
+		PopActiveSnapshot();
+		CommitTransactionCommand();
+		return;
+	}
+
+	/*
 	 * Get a session-level lock too. This will protect our access to the
 	 * relation across multiple transactions, so that we can vacuum the
 	 * relation's TOAST table (if any) secure in the knowledge that no one is
@@ -821,7 +842,8 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 			SIMPLE_FAULT_INJECTOR("vacuum_relation_open_relation_during_drop_phase");
 		}
 
-		vacuum_rel(onerel, relid, vacstmt, lmode, for_wraparound);
+		vacuum_rel(onerel, relid, vacstmt, lmode, for_wraparound,
+				   bitmap_lock_checked);
 
 
 		/*
@@ -852,7 +874,7 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 		vacuum_rel_ao_phase(onerel, relid, vacstmt, lmode, for_wraparound,
 							NIL,
 							NIL,
-							AOVAC_PREPARE);
+							AOVAC_PREPARE, bitmap_lock_checked);
 
 		PopActiveSnapshot();
 		if (Gp_role != GP_ROLE_EXECUTE)
@@ -906,7 +928,7 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 				vacuum_rel_ao_phase(onerel, relid, vacstmt, lmode, for_wraparound,
 									list_make1_int(insertSegNo),
 									compactNowList,
-									AOVAC_COMPACT);
+									AOVAC_COMPACT, false);
 				PopActiveSnapshot();
 				if (Gp_role != GP_ROLE_EXECUTE)
 					CommitTransactionCommand();
@@ -987,7 +1009,7 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 			vacuum_rel_ao_phase(onerel, relid, vacstmt, lmode, for_wraparound,
 								NIL,	/* insert segno */
 								compactNowList,
-								AOVAC_DROP);
+								AOVAC_DROP, false);
 			PopActiveSnapshot();
 			if (Gp_role != GP_ROLE_EXECUTE)
 				CommitTransactionCommand();
@@ -1012,7 +1034,7 @@ vacuumStatement_Relation(VacuumStmt *vacstmt, Oid relid,
 			vacuum_rel_ao_phase(onerel, relid, vacstmt, lmode, for_wraparound,
 								insertedSegmentFileList,
 								compactedSegmentFileList,
-								AOVAC_CLEANUP);
+								AOVAC_CLEANUP, false);
 			PopActiveSnapshot();
 			if (Gp_role != GP_ROLE_EXECUTE)
 				CommitTransactionCommand();
@@ -1118,6 +1140,18 @@ get_rel_oids(Oid relid, VacuumStmt *vacstmt, int stmttype)
 			 * and then.
 			 */
 			relid = RangeVarGetRelid(vacstmt->relation, NoLock, false);
+
+			/*
+			 * For SKIP_LOCKED, expand partitions only on the coordinator so
+			 * executors never touch partitions that the coordinator skipped.
+			 */
+			if (Gp_role == GP_ROLE_EXECUTE && (vacstmt->options & VACOPT_NOWAIT))
+			{
+				oldcontext = MemoryContextSwitchTo(vac_context);
+				oid_list = list_make1_oid(relid);
+				MemoryContextSwitchTo(oldcontext);
+				return oid_list;
+			}
 
 			if (rel_is_partitioned(relid))
 			{
@@ -2258,13 +2292,14 @@ vacuum_rel_ao_phase(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lm
 					bool for_wraparound,
 					List *compaction_insert_segno,
 					List *compaction_segno,
-					AOVacuumPhase phase)
+					AOVacuumPhase phase, bool bitmap_lock_checked)
 {
 	vacstmt->appendonly_compaction_insert_segno = compaction_insert_segno;
 	vacstmt->appendonly_compaction_segno = compaction_segno;
 	vacstmt->appendonly_phase = phase;
 
-	vacuum_rel(onerel, relid, vacstmt, lmode, for_wraparound);
+	vacuum_rel(onerel, relid, vacstmt, lmode, for_wraparound,
+			   bitmap_lock_checked);
 }
 
 
@@ -2284,7 +2319,7 @@ vacuum_rel_ao_phase(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lm
  */
 static bool
 vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
-		   bool for_wraparound)
+		   bool for_wraparound, bool bitmap_lock_checked)
 {
 	Oid			toast_relid;
 	Oid			aoseg_relid = InvalidOid;
@@ -2300,6 +2335,11 @@ vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 	int			save_nestlevel;
 	MemoryContext oldcontext;
 	bool		dispatch;
+	int			aux_options = vacstmt->options;
+
+	/* Manual SKIP_LOCKED applies only to the base relation. */
+	if (!IsAutoVacuumWorkerProcess())
+		aux_options &= ~VACOPT_NOWAIT;
 
 	if (Gp_role == GP_ROLE_DISPATCH && onerel)
 		dispatch = true;
@@ -2426,37 +2466,12 @@ vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 	save_nestlevel = NewGUCNestLevel();
 
 	/*
-	 * If we are in the dispatch mode, dispatch this modified
-	 * vacuum statement to QEs, and wait for them to finish.
+	 * Bitmap index maintenance may reindex the table. Take ShareLock to
+	 * prevent deadlocks with concurrent inserts (MPP-5960).
 	 */
-	if (Gp_role == GP_ROLE_DISPATCH)
-	{
-		int 		i, nindexes;
-		bool 		has_bitmap = false;
-		Relation   *i_rel = NULL;
-
-		vac_open_indexes(onerel, AccessShareLock, &nindexes, &i_rel);
-		if (i_rel != NULL)
-		{
-			for (i = 0; i < nindexes; i++)
-			{
-				if (RelationIsBitmapIndex(i_rel[i]))
-				{
-					has_bitmap = true;
-					break;
-				}
-			}
-		}
-		vac_close_indexes(nindexes, i_rel, AccessShareLock);
-
-		/*
-		 * We have to acquire a ShareLock for the relation which has bitmap
-		 * indexes, since reindex is used later. Otherwise, concurrent
-		 * vacuum and inserts may cause deadlock. MPP-5960
-		 */
-		if (has_bitmap)
-			LockRelation(onerel, ShareLock);
-	}
+	if (Gp_role == GP_ROLE_DISPATCH && !bitmap_lock_checked &&
+		vacuum_has_bitmap_index(onerel))
+		LockRelation(onerel, ShareLock);
 
 	/*
 	 * Do the actual work --- either FULL or "lazy" vacuum
@@ -2504,13 +2519,13 @@ vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 		if (toast_relid != InvalidOid && toast_rangevar != NULL)
 		{
 			VacuumStmt *vacstmt_toast = makeNode(VacuumStmt);
-			vacstmt_toast->options = vacstmt->options;
+			vacstmt_toast->options = aux_options;
 			vacstmt_toast->freeze_min_age = vacstmt->freeze_min_age;
 			vacstmt_toast->freeze_table_age = vacstmt->freeze_table_age;
 			vacstmt_toast->skip_twophase = vacstmt->skip_twophase;
 
 			vacstmt_toast->relation = toast_rangevar;
-			vacuum_rel(NULL, toast_relid, vacstmt_toast, lmode, for_wraparound);
+			vacuum_rel(NULL, toast_relid, vacstmt_toast, lmode, for_wraparound, false);
 		}
 	}
 
@@ -2529,7 +2544,7 @@ vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 		  vacstmt->appendonly_phase == AOVAC_PREPARE))
 	{
 		VacuumStmt *vacstmt_ao_aux = makeNode(VacuumStmt);
-		vacstmt_ao_aux->options = vacstmt->options;
+		vacstmt_ao_aux->options = aux_options;
 		vacstmt_ao_aux->freeze_min_age = vacstmt->freeze_min_age;
 		vacstmt_ao_aux->freeze_table_age = vacstmt->freeze_table_age;
 
@@ -2537,21 +2552,21 @@ vacuum_rel(Relation onerel, Oid relid, VacuumStmt *vacstmt, LOCKMODE lmode,
 		if (aoseg_relid != InvalidOid && aoseg_rangevar != NULL)
 		{
 			vacstmt_ao_aux->relation = aoseg_rangevar;
-			vacuum_rel(NULL, aoseg_relid, vacstmt_ao_aux, lmode, for_wraparound);
+			vacuum_rel(NULL, aoseg_relid, vacstmt_ao_aux, lmode, for_wraparound, false);
 		}
 
 		/* do the same for an AO block directory table, if any */
 		if (aoblkdir_relid != InvalidOid && aoblkdir_rangevar != NULL)
 		{
 			vacstmt_ao_aux->relation = aoblkdir_rangevar;
-			vacuum_rel(NULL, aoblkdir_relid, vacstmt_ao_aux, lmode, for_wraparound);
+			vacuum_rel(NULL, aoblkdir_relid, vacstmt_ao_aux, lmode, for_wraparound, false);
 		}
 
 		/* do the same for an AO visimap, if any */
 		if (aovisimap_relid != InvalidOid && aovisimap_rangevar != NULL)
 		{
 			vacstmt_ao_aux->relation = aovisimap_rangevar;
-			vacuum_rel(NULL, aovisimap_relid, vacstmt_ao_aux, lmode, for_wraparound);
+			vacuum_rel(NULL, aovisimap_relid, vacstmt_ao_aux, lmode, for_wraparound, false);
 		}
 	}
 
@@ -2870,6 +2885,46 @@ appendonly_tid_reaped(ItemPointer itemptr, void *state)
 	int segno = AOTupleIdGet_segmentFileNum((AOTupleId *)itemptr);
 
 	return bms_is_member(segno, dead_segs);
+}
+
+/*
+ * Check whether any vacuumable index requires a stronger table lock.
+ */
+static bool
+vacuum_has_bitmap_index(Relation relation)
+{
+	List	   *indexoidlist = RelationGetIndexList(relation);
+	ListCell   *cell;
+	bool		has_bitmap = false;
+
+	/* The table lock protects the index list while we read the catalogs. */
+	foreach(cell, indexoidlist)
+	{
+		Oid			indexoid = lfirst_oid(cell);
+		HeapTuple	tuple;
+		bool		is_bitmap;
+
+		tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(indexoid));
+		if (!HeapTupleIsValid(tuple))
+			continue;
+
+		is_bitmap = ((Form_pg_class) GETSTRUCT(tuple))->relam == BITMAP_AM_OID;
+		ReleaseSysCache(tuple);
+		if (!is_bitmap)
+			continue;
+
+		tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(indexoid));
+		if (!HeapTupleIsValid(tuple))
+			continue;
+
+		has_bitmap = IndexIsReady((Form_pg_index) GETSTRUCT(tuple));
+		ReleaseSysCache(tuple);
+		if (has_bitmap)
+			break;
+	}
+	list_free(indexoidlist);
+
+	return has_bitmap;
 }
 
 /*
