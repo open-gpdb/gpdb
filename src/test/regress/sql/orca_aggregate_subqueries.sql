@@ -15,6 +15,7 @@ ANALYZE i;
 SELECT a, d,
     (SELECT sum(b)+1 FROM i WHERE i.a=o.d) AS sum_plus_one,
     (SELECT coalesce(sum(b),0)+1 FROM i WHERE i.a=o.d) AS coalesce_sum,
+    (SELECT coalesce(avg(b),0)+1 FROM i WHERE i.a=o.d) AS coalesce_avg,
     (SELECT count(*)+coalesce(sum(b),0) FROM i WHERE i.a=o.d) AS multiple_aggs,
     (SELECT sum(b) IS NULL FROM i WHERE i.a=o.d) AS null_sum
 FROM o ORDER BY d,a;
@@ -88,7 +89,9 @@ CREATE AGGREGATE agg_sq.sum(int) (SFUNC=int4pl, STYPE=int4, INITCOND='7');
 CREATE AGGREGATE agg_sq.avg(int) (SFUNC=int4pl, STYPE=int4, INITCOND='9');
 SELECT a,d,
     (SELECT agg_sq.sum(b) FROM i WHERE i.a=o.d) AS custom_sum,
-    (SELECT agg_sq.avg(b) FROM i WHERE i.a=o.d) AS custom_avg
+    (SELECT agg_sq.avg(b) FROM i WHERE i.a=o.d) AS custom_avg,
+    (SELECT coalesce(agg_sq.sum(b),0)+1 FROM i WHERE i.a=o.d) AS custom_sum_expr,
+    (SELECT coalesce(agg_sq.avg(b),0)+1 FROM i WHERE i.a=o.d) AS custom_avg_expr
 FROM o ORDER BY d,a;
 DROP AGGREGATE agg_sq.sum(int);
 DROP AGGREGATE agg_sq.avg(int);
@@ -144,6 +147,14 @@ SELECT d,(SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d)
 FROM many_o o;
 SELECT count(*) AS rows, sum(v) AS total FROM (
     SELECT (SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d) AS v
+    FROM many_o o
+) q;
+-- SUM/AVG projections use typed NULLs for missing groups, without a SubPlan.
+EXPLAIN (COSTS OFF)
+SELECT d,(SELECT coalesce(avg(b),0)+1 FROM many_i i WHERE i.a=o.d)
+FROM many_o o;
+SELECT count(*) AS rows, sum(v) AS total FROM (
+    SELECT (SELECT coalesce(avg(b),0)+1 FROM many_i i WHERE i.a=o.d) AS v
     FROM many_o o
 ) q;
 SELECT count(*) AS rows, sum(v) AS total FROM (

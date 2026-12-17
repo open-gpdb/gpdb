@@ -14,17 +14,18 @@ ANALYZE i;
 SELECT a, d,
     (SELECT sum(b)+1 FROM i WHERE i.a=o.d) AS sum_plus_one,
     (SELECT coalesce(sum(b),0)+1 FROM i WHERE i.a=o.d) AS coalesce_sum,
+    (SELECT coalesce(avg(b),0)+1 FROM i WHERE i.a=o.d) AS coalesce_avg,
     (SELECT count(*)+coalesce(sum(b),0) FROM i WHERE i.a=o.d) AS multiple_aggs,
     (SELECT sum(b) IS NULL FROM i WHERE i.a=o.d) AS null_sum
 FROM o ORDER BY d,a;
- a | d | sum_plus_one | coalesce_sum | multiple_aggs | null_sum 
----+---+--------------+--------------+---------------+----------
- 0 | 0 |              |            1 |             0 | t
-   | 0 |              |            1 |             0 | t
- 2 | 1 |           31 |           31 |            32 | f
- 1 | 2 |              |            1 |             1 | t
- 3 | 3 |              |            1 |             0 | t
- 0 |   |              |            1 |             0 | t
+ a | d | sum_plus_one | coalesce_sum |    coalesce_avg     | multiple_aggs | null_sum 
+---+---+--------------+--------------+---------------------+---------------+----------
+ 0 | 0 |              |            1 |                   1 |             0 | t
+   | 0 |              |            1 |                   1 |             0 | t
+ 2 | 1 |           31 |           31 | 16.0000000000000000 |            32 | f
+ 1 | 2 |              |            1 |                   1 |             1 | t
+ 3 | 3 |              |            1 |                   1 |             0 | t
+ 0 |   |              |            1 |                   1 |             0 | t
 (6 rows)
 
 -- HAVING can remove either a real group or the scalar aggregate's empty row.
@@ -171,16 +172,18 @@ CREATE AGGREGATE agg_sq.sum(int) (SFUNC=int4pl, STYPE=int4, INITCOND='7');
 CREATE AGGREGATE agg_sq.avg(int) (SFUNC=int4pl, STYPE=int4, INITCOND='9');
 SELECT a,d,
     (SELECT agg_sq.sum(b) FROM i WHERE i.a=o.d) AS custom_sum,
-    (SELECT agg_sq.avg(b) FROM i WHERE i.a=o.d) AS custom_avg
+    (SELECT agg_sq.avg(b) FROM i WHERE i.a=o.d) AS custom_avg,
+    (SELECT coalesce(agg_sq.sum(b),0)+1 FROM i WHERE i.a=o.d) AS custom_sum_expr,
+    (SELECT coalesce(agg_sq.avg(b),0)+1 FROM i WHERE i.a=o.d) AS custom_avg_expr
 FROM o ORDER BY d,a;
- a | d | custom_sum | custom_avg 
----+---+------------+------------
- 0 | 0 |          7 |          9
-   | 0 |          7 |          9
- 2 | 1 |         37 |         39
- 1 | 2 |          7 |          9
- 3 | 3 |          7 |          9
- 0 |   |          7 |          9
+ a | d | custom_sum | custom_avg | custom_sum_expr | custom_avg_expr 
+---+---+------------+------------+-----------------+-----------------
+ 0 | 0 |          7 |          9 |               8 |              10
+   | 0 |          7 |          9 |               8 |              10
+ 2 | 1 |         37 |         39 |              38 |              40
+ 1 | 2 |          7 |          9 |               8 |              10
+ 3 | 3 |          7 |          9 |               8 |              10
+ 0 |   |          7 |          9 |               8 |              10
 (6 rows)
 
 DROP AGGREGATE agg_sq.sum(int);
@@ -282,8 +285,8 @@ WHERE 0=(SELECT count(*) FROM many_i i WHERE i.a=o.d HAVING count(*)<10);
 EXPLAIN (COSTS OFF)
 SELECT d,(SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d)
 FROM many_o o;
-                              QUERY PLAN                              
-----------------------------------------------------------------------
+                       QUERY PLAN                       
+--------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    ->  Result
          ->  Hash Left Join
@@ -294,15 +297,8 @@ FROM many_o o;
                            ->  HashAggregate
                                  Group Key: many_i.a
                                  ->  Seq Scan on many_i
-         SubPlan 1  (slice1; segments: 3)
-           ->  Result
-                 ->  Result
-                       One-Time Filter: ("outer".ColRef_0031 IS NULL)
-                       ->  Aggregate
-                             ->  Result
-                                   One-Time Filter: false
  Optimizer: Pivotal Optimizer (GPORCA)
-(18 rows)
+(11 rows)
 
 SELECT count(*) AS rows, sum(v) AS total FROM (
     SELECT (SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d) AS v
@@ -311,6 +307,34 @@ SELECT count(*) AS rows, sum(v) AS total FROM (
  rows | total 
 ------+-------
  2002 | 22002
+(1 row)
+
+-- SUM/AVG projections use typed NULLs for missing groups, without a SubPlan.
+EXPLAIN (COSTS OFF)
+SELECT d,(SELECT coalesce(avg(b),0)+1 FROM many_i i WHERE i.a=o.d)
+FROM many_o o;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Gather Motion 3:1  (slice1; segments: 3)
+   ->  Result
+         ->  Hash Left Join
+               Hash Cond: (many_o.d = many_i.a)
+               ->  Seq Scan on many_o
+               ->  Hash
+                     ->  Result
+                           ->  HashAggregate
+                                 Group Key: many_i.a
+                                 ->  Seq Scan on many_i
+ Optimizer: Pivotal Optimizer (GPORCA)
+(11 rows)
+
+SELECT count(*) AS rows, sum(v) AS total FROM (
+    SELECT (SELECT coalesce(avg(b),0)+1 FROM many_i i WHERE i.a=o.d) AS v
+    FROM many_o o
+) q;
+ rows |           total           
+------+---------------------------
+ 2002 | 4002.00000000000000000000
 (1 row)
 
 SELECT count(*) AS rows, sum(v) AS total FROM (
@@ -410,11 +434,11 @@ FROM o ORDER BY d,a;
 EXPLAIN (COSTS OFF)
 SELECT d FROM many_o o
 WHERE 1 IN (SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d);
-                                                         QUERY PLAN                                                         
-----------------------------------------------------------------------------------------------------------------------------
+                                                                        QUERY PLAN                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------
  Gather Motion 3:1  (slice1; segments: 3)
    ->  Result
-         Filter: (1 = CASE WHEN "outer".ColRef_0030 THEN (COALESCE((sum(many_i.b)), '0'::bigint) + 1) ELSE (SubPlan 1) END)
+         Filter: (1 = CASE WHEN "outer".ColRef_0030 THEN (COALESCE((sum(many_i.b)), '0'::bigint) + 1) ELSE (COALESCE(NULL::bigint, '0'::bigint) + 1) END)
          ->  Hash Left Join
                Hash Cond: (many_o.d = many_i.a)
                ->  Seq Scan on many_o
@@ -423,15 +447,8 @@ WHERE 1 IN (SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d);
                            ->  HashAggregate
                                  Group Key: many_i.a
                                  ->  Seq Scan on many_i
-         SubPlan 1  (slice1; segments: 3)
-           ->  Result
-                 ->  Result
-                       One-Time Filter: ("outer".ColRef_0030 IS NULL)
-                       ->  Aggregate
-                             ->  Result
-                                   One-Time Filter: false
  Optimizer: Pivotal Optimizer (GPORCA)
-(19 rows)
+(12 rows)
 
 SELECT count(*) FROM many_o o
 WHERE 1 IN (SELECT coalesce(sum(b),0)+1 FROM many_i i WHERE i.a=o.d);

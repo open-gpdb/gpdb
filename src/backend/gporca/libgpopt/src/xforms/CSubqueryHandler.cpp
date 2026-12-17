@@ -407,10 +407,10 @@ PexprSubstituteAggColumns(CMemoryPool *mp, CExpression *pexpr,
 }
 
 
-// Type metadata identifies the built-in MIN/MAX aggregates; their empty-input
-// result is NULL. Do not infer this for an arbitrary aggregate of the same type.
+// Type metadata identifies built-in MIN/MAX and SUM/AVG aggregates whose
+// empty-input result is NULL. Do not infer this from a name or result type.
 static BOOL
-FMinMaxAgg(CExpression *project_elem)
+FNullOnEmptyAgg(CExpression *project_elem)
 {
 	CExpression *agg = (*project_elem)[0];
 	if (COperator::EopScalarAggFunc != agg->Pop()->Eopid())
@@ -420,7 +420,21 @@ FMinMaxAgg(CExpression *project_elem)
 	const CColRef *colref =
 		CScalarProjectElement::PopConvert(project_elem->Pop())->Pcr();
 	CScalarAggFunc *agg_func = CScalarAggFunc::PopConvert(agg->Pop());
-	return agg_func->IsMinMax(colref->RetrieveType());
+	if (agg_func->IsMinMax(colref->RetrieveType()))
+	{
+		return true;
+	}
+	CExpression *args = (*agg)[EaggfuncIndexArgs];
+	if (1 != args->Arity())
+	{
+		return false;
+	}
+	CMDAccessor *md_accessor = COptCtxt::PoctxtFromTLS()->Pmda();
+	const IMDType *arg_type = md_accessor->RetrieveType(
+		CScalar::PopConvert((*args)[0]->Pop())->MdidType());
+	IMDId *agg_mdid = CScalarAggFunc::PopConvert(agg->Pop())->MDId();
+	return agg_mdid->Equals(arg_type->GetMdidForAggType(IMDType::EaggSum)) ||
+		   agg_mdid->Equals(arg_type->GetMdidForAggType(IMDType::EaggAvg));
 }
 
 
@@ -441,27 +455,8 @@ FScalarAggReturnsNullOnEmpty(CExpression *pexprInner, const CColRef *colref)
 		return false;
 	}
 	CExpression *elem = (*(*pexprGbAgg)[1])[0];
-	CExpression *agg = (*elem)[0];
-	if (CScalarProjectElement::PopConvert(elem->Pop())->Pcr() != colref ||
-		COperator::EopScalarAggFunc != agg->Pop()->Eopid())
-	{
-		return false;
-	}
-	if (FMinMaxAgg(elem))
-	{
-		return true;
-	}
-	CExpression *args = (*agg)[EaggfuncIndexArgs];
-	if (1 != args->Arity())
-	{
-		return false;
-	}
-	CMDAccessor *md_accessor = COptCtxt::PoctxtFromTLS()->Pmda();
-	const IMDType *arg_type = md_accessor->RetrieveType(
-		CScalar::PopConvert((*args)[0]->Pop())->MdidType());
-	IMDId *agg_mdid = CScalarAggFunc::PopConvert(agg->Pop())->MDId();
-	return agg_mdid->Equals(arg_type->GetMdidForAggType(IMDType::EaggSum)) ||
-		   agg_mdid->Equals(arg_type->GetMdidForAggType(IMDType::EaggAvg));
+	return CScalarProjectElement::PopConvert(elem->Pop())->Pcr() == colref &&
+		   FNullOnEmptyAgg(elem);
 }
 
 
@@ -584,7 +579,7 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 									   colref->TypeModifier()));
 	}
 
-	// COUNT and MIN/MAX have known empty-input values. Substitute every
+	// COUNT, MIN/MAX and SUM/AVG have known empty-input values. Substitute every
 	// aggregate output, including duplicate COUNTs used by SELECT and HAVING,
 	// before evaluating projections and filters for the missing group.
 	CExpression *known_empty_value = NULL;
@@ -602,7 +597,7 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 		{
 			empty_values->Append(CUtils::PexprScalarConstInt8(mp, 0));
 		}
-		else if (FMinMaxAgg(elem))
+		else if (FNullOnEmptyAgg(elem))
 		{
 			empty_values->Append(CUtils::PexprScalarConstNull(
 				mp, agg_col->RetrieveType(), agg_col->TypeModifier()));
