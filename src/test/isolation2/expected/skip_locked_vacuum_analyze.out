@@ -4,6 +4,10 @@
 ERROR:  skip_locked is impossible without gp_aux_catalog
 DETAIL:  create and upgrade extension gp_aux_catalog to version 1.1
 
+1: vacuum SKIP_LOCKED tp;
+ERROR:  skip_locked is impossible without gp_aux_catalog
+DETAIL:  create and upgrade extension gp_aux_catalog to version 1.1
+
 1: create extension gp_aux_catalog;
 CREATE
 1: alter extension gp_aux_catalog update to '1.1';
@@ -23,8 +27,64 @@ LOCK
 2: analyze SKIP_LOCKED tp;
 ANALYZE
 
+2: set statement_timeout = '30s';
+SET
+2: vacuum SKIP_LOCKED tp;
+VACUUM
+2: select exists(select 1 from pg_stat_last_operation where objid = 'tp_1_prt_2'::regclass and staactionname = 'VACUUM') and not exists(select 1 from pg_stat_last_operation where objid = 'tp_1_prt_3'::regclass and staactionname = 'VACUUM') as skipped;
+ skipped 
+---------
+ t       
+(1 row)
+2: vacuum (FULL, SKIP_LOCKED) tp_1_prt_3;
+VACUUM
+
 1: rollback;
 ROLLBACK
+
+1: begin;
+BEGIN
+1: lock table tp_1_prt_3 in access share mode;
+LOCK
+2: vacuum full skip_locked tp_1_prt_3;
+VACUUM
+2: select count(*) from pg_stat_last_operation where objid = 'tp_1_prt_3'::regclass and staactionname = 'VACUUM' and stasubtype = 'FULL';
+ count 
+-------
+ 0     
+(1 row)
+2: vacuum skip_locked tp_1_prt_3;
+VACUUM
+2: select count(*) from pg_stat_last_operation where objid = 'tp_1_prt_3'::regclass and staactionname = 'VACUUM';
+ count 
+-------
+ 1     
+(1 row)
+1: rollback;
+ROLLBACK
+
+1: create table bitmap_vacuum_skip_locked (id integer) with (appendonly=false) distributed by (id);
+CREATE
+1: create index on bitmap_vacuum_skip_locked using bitmap (id);
+CREATE
+1: begin;
+BEGIN
+1: insert into bitmap_vacuum_skip_locked values (1);
+INSERT 1
+2: vacuum skip_locked bitmap_vacuum_skip_locked;
+VACUUM
+2: select count(*) from pg_stat_last_operation where objid = 'bitmap_vacuum_skip_locked'::regclass and staactionname = 'VACUUM';
+ count 
+-------
+ 0     
+(1 row)
+1: rollback;
+ROLLBACK
+1: drop table bitmap_vacuum_skip_locked;
+DROP
+
+2: vacuum (SKIP_LOCKED, ANALYZE) tp_1_prt_3;
+VACUUM
 
 1:drop table tp;
 DROP
