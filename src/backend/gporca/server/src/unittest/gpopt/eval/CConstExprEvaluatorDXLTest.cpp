@@ -17,12 +17,17 @@
 
 #include "unittest/gpopt/eval/CConstExprEvaluatorDXLTest.h"
 
+#include "gpos/common/CAutoRef.h"
+
 #include "gpopt/base/CAutoOptCtxt.h"
 #include "gpopt/base/CUtils.h"
 #include "gpopt/eval/CConstExprEvaluatorDXL.h"
 #include "gpopt/exception.h"
 #include "gpopt/mdcache/CMDAccessor.h"
 #include "gpopt/operators/CExpression.h"
+#include "gpopt/operators/CPredicateUtils.h"
+#include "gpopt/operators/CScalarConst.h"
+#include "naucrates/base/IDatumInt4.h"
 #include "naucrates/dxl/operators/CDXLDatumInt4.h"
 #include "naucrates/dxl/operators/CDXLNode.h"
 #include "naucrates/dxl/operators/CDXLScalarConstValue.h"
@@ -85,6 +90,8 @@ CConstExprEvaluatorDXLTest::EresUnittest()
 										 EresUnittest_ScalarContainingVariables,
 									 gpdxl::ExmaGPOPT,
 									 gpdxl::ExmiEvalUnsupportedScalarExpr),
+			GPOS_UNITTEST_FUNC(CConstExprEvaluatorDXLTest::
+							   EresUnittest_ComparisonWithImmutableCast),
 		};
 
 		return CUnittest::EresExecute(rgut, GPOS_ARRAY_SIZE(rgut));
@@ -187,6 +194,35 @@ CConstExprEvaluatorDXLTest::EresUnittest_ScalarContainingVariables()
 	CRefCount::SafeRelease(pexprResult);
 	pexprFunCall->Release();
 	pceeval->Release();
+
+	return GPOS_OK;
+}
+
+GPOS_RESULT
+CConstExprEvaluatorDXLTest::EresUnittest_ComparisonWithImmutableCast()
+{
+	CTestUtils::CTestSetup testsetup;
+	CMemoryPool *mp = testsetup.Pmp();
+	CMDAccessor *md_accessor = testsetup.Pmda();
+	CDummyConstDXLNodeEvaluator consteval(mp, md_accessor, m_iDefaultEvalValue);
+	CAutoRef<CConstExprEvaluatorDXL> evaluator(
+		GPOS_NEW(mp) CConstExprEvaluatorDXL(mp, md_accessor, &consteval));
+
+	// The int4-to-int8 cast uses a function and is not binary-coercible.
+	CExpression *cast_expr = CUtils::PexprCast(
+		mp, md_accessor, CUtils::PexprScalarConstInt4(mp, 42),
+		md_accessor->PtMDType<IMDTypeInt8>()->MDId());
+	CAutoRef<CExpression> comparison(CUtils::PexprScalarEqCmp(
+		mp, cast_expr, CUtils::PexprScalarConstInt8(mp, 42)));
+	GPOS_RTL_ASSERT(
+		!CPredicateUtils::FCompareConstToConstIgnoreCast(comparison.Value()));
+
+	CAutoRef<CExpression> result(evaluator->PexprEval(comparison.Value()));
+	GPOS_RTL_ASSERT(CUtils::FScalarConst(result.Value()));
+	const IDatumInt4 *datum = dynamic_cast<const IDatumInt4 *>(
+		CScalarConst::PopConvert(result->Pop())->GetDatum());
+	GPOS_RTL_ASSERT(NULL != datum && !datum->IsNull() &&
+					datum->Value() == m_iDefaultEvalValue);
 
 	return GPOS_OK;
 }

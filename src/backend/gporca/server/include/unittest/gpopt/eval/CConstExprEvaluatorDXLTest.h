@@ -100,6 +100,9 @@ public:
 
 	// test that evaluation fails for a scalar with variables
 	static GPOS_RESULT EresUnittest_ScalarContainingVariables();
+
+	// test that an immutable non-binary cast of a constant can be evaluated
+	static GPOS_RESULT EresUnittest_ComparisonWithImmutableCast();
 };
 }  // namespace gpopt
 
