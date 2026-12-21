@@ -4108,11 +4108,12 @@ CXformUtils::PexprPartialDynamicIndexGet(
 			{
 				CColRef *pcrOld = (*pdrgpcrOuter)[ul];
 				CColRef *new_colref = (*pdrgpcrNewOuter)[ul];
-#ifdef GPOS_DEBUG
-				BOOL fInserted =
-#endif
-					colref_mapping->Insert(GPOS_NEW(mp) ULONG(pcrOld->Id()),
-										   new_colref);
+				ULONG *colid = GPOS_NEW(mp) ULONG(pcrOld->Id());
+				BOOL fInserted = colref_mapping->Insert(colid, new_colref);
+				if (!fInserted)
+				{
+					GPOS_DELETE(colid);
+				}
 				GPOS_ASSERT(fInserted);
 			}
 		}

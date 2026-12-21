@@ -416,11 +416,12 @@ CXformLeftOuter2InnerUnionAllLeftAntiSemiJoin::PexprProjectOverLeftAntiSemiJoin(
 	{
 		ULONG ulOrigIndex = *(*pdrgpulIndexesOfOuter)[ul];
 		CColRef *pcrOriginal = (*pdrgpcrJoinOutput)[ulOrigIndex];
-#ifdef GPOS_DEBUG
-		BOOL fInserted =
-#endif
-			colref_mapping->Insert(GPOS_NEW(mp) ULONG(pcrOriginal->Id()),
-								   (*pdrgpcrOuterCopy)[ul]);
+		ULONG *colid = GPOS_NEW(mp) ULONG(pcrOriginal->Id());
+		BOOL fInserted = colref_mapping->Insert(colid, (*pdrgpcrOuterCopy)[ul]);
+		if (!fInserted)
+		{
+			GPOS_DELETE(colid);
+		}
 		GPOS_ASSERT(fInserted);
 	}
 
