@@ -117,6 +117,8 @@ CConstExprEvaluatorDXLTest::EresUnittest()
 //		Test that evaluation fails for a non scalar input.
 //
 //---------------------------------------------------------------------------
+// SQL example: SELECT * FROM base_table;
+// The evaluator receives the table scan, a relational expression.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_NonScalar()
 {
@@ -146,6 +148,8 @@ CConstExprEvaluatorDXLTest::EresUnittest_NonScalar()
 //		Test that an error is raised for a scalar with a nested subquery.
 //
 //---------------------------------------------------------------------------
+// SQL example: SELECT c = ANY (VALUES (0), (1), (2)) FROM rel1;
+// The evaluator receives the ANY expression with its subquery.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_NestedSubquery()
 {
@@ -179,6 +183,8 @@ CConstExprEvaluatorDXLTest::EresUnittest_NestedSubquery()
 //		Test that an error is raised for a scalar containing variables.
 //
 //---------------------------------------------------------------------------
+// SQL example: SELECT 200 = t.c FROM t;
+// The evaluator receives the comparison with the column reference.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_ScalarContainingVariables()
 {
@@ -225,6 +231,8 @@ CConstExprEvaluatorDXLTest::AssertEvaluatesToDefault(CMemoryPool *mp,
 					datum->Value() == m_iDefaultEvalValue);
 }
 
+// SQL example: SELECT 42::integer = 42::integer;
+// The test checks that the original comparison check accepts it.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_ConstantComparison()
 {
@@ -239,6 +247,8 @@ CConstExprEvaluatorDXLTest::EresUnittest_ConstantComparison()
 	return GPOS_OK;
 }
 
+// SQL example: SELECT CAST(42::integer AS bigint) = 42::bigint;
+// The test constructs the cast node directly to avoid SQL constant folding.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_ComparisonWithImmutableCast()
 {
@@ -259,6 +269,8 @@ CConstExprEvaluatorDXLTest::EresUnittest_ComparisonWithImmutableCast()
 	return GPOS_OK;
 }
 
+// SQL example: SELECT 42::integer;
+// The evaluator receives the standalone constant.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_ImmutableConstant()
 {
@@ -295,12 +307,16 @@ CConstExprEvaluatorDXLTest::EvaluateColumnFreeFunction(OID func_oid)
 	return GPOS_OK;
 }
 
+// SQL example: SELECT pg_backend_pid();
+// The evaluator must reject the STABLE function.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_StableFunction()
 {
 	return EvaluateColumnFreeFunction(2026 /*pg_backend_pid*/);
 }
 
+// SQL example: SELECT random();
+// The evaluator must reject the VOLATILE function.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_VolatileFunction()
 {
