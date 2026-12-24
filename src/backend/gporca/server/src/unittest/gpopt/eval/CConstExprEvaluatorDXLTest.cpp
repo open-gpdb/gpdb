@@ -17,12 +17,18 @@
 
 #include "unittest/gpopt/eval/CConstExprEvaluatorDXLTest.h"
 
+#include "gpos/common/CAutoRef.h"
+
 #include "gpopt/base/CAutoOptCtxt.h"
 #include "gpopt/base/CUtils.h"
 #include "gpopt/eval/CConstExprEvaluatorDXL.h"
 #include "gpopt/exception.h"
 #include "gpopt/mdcache/CMDAccessor.h"
 #include "gpopt/operators/CExpression.h"
+#include "gpopt/operators/CPredicateUtils.h"
+#include "gpopt/operators/CScalarConst.h"
+#include "gpopt/operators/CScalarFunc.h"
+#include "naucrates/base/IDatumInt4.h"
 #include "naucrates/dxl/operators/CDXLDatumInt4.h"
 #include "naucrates/dxl/operators/CDXLNode.h"
 #include "naucrates/dxl/operators/CDXLScalarConstValue.h"
@@ -85,6 +91,18 @@ CConstExprEvaluatorDXLTest::EresUnittest()
 										 EresUnittest_ScalarContainingVariables,
 									 gpdxl::ExmaGPOPT,
 									 gpdxl::ExmiEvalUnsupportedScalarExpr),
+			GPOS_UNITTEST_FUNC(
+				CConstExprEvaluatorDXLTest::EresUnittest_ConstantComparison),
+			GPOS_UNITTEST_FUNC(
+				CConstExprEvaluatorDXLTest::EresUnittest_ComparisonWithImmutableCast),
+			GPOS_UNITTEST_FUNC(
+				CConstExprEvaluatorDXLTest::EresUnittest_ImmutableConstant),
+			GPOS_UNITTEST_FUNC_THROW(
+				CConstExprEvaluatorDXLTest::EresUnittest_StableFunction,
+				gpdxl::ExmaGPOPT, gpdxl::ExmiEvalUnsupportedScalarExpr),
+			GPOS_UNITTEST_FUNC_THROW(
+				CConstExprEvaluatorDXLTest::EresUnittest_VolatileFunction,
+				gpdxl::ExmaGPOPT, gpdxl::ExmiEvalUnsupportedScalarExpr),
 		};
 
 		return CUnittest::EresExecute(rgut, GPOS_ARRAY_SIZE(rgut));
@@ -99,6 +117,8 @@ CConstExprEvaluatorDXLTest::EresUnittest()
 //		Test that evaluation fails for a non scalar input.
 //
 //---------------------------------------------------------------------------
+// SQL example: SELECT * FROM base_table;
+// The evaluator receives the table scan, a relational expression.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_NonScalar()
 {
@@ -128,6 +148,8 @@ CConstExprEvaluatorDXLTest::EresUnittest_NonScalar()
 //		Test that an error is raised for a scalar with a nested subquery.
 //
 //---------------------------------------------------------------------------
+// SQL example: SELECT c = ANY (VALUES (0), (1), (2)) FROM rel1;
+// The evaluator receives the ANY expression with its subquery.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_NestedSubquery()
 {
@@ -161,6 +183,8 @@ CConstExprEvaluatorDXLTest::EresUnittest_NestedSubquery()
 //		Test that an error is raised for a scalar containing variables.
 //
 //---------------------------------------------------------------------------
+// SQL example: SELECT 200 = t.c FROM t;
+// The evaluator receives the comparison with the column reference.
 GPOS_RESULT
 CConstExprEvaluatorDXLTest::EresUnittest_ScalarContainingVariables()
 {
@@ -189,6 +213,114 @@ CConstExprEvaluatorDXLTest::EresUnittest_ScalarContainingVariables()
 	pceeval->Release();
 
 	return GPOS_OK;
+}
+
+void
+CConstExprEvaluatorDXLTest::AssertEvaluatesToDefault(CMemoryPool *mp,
+													CMDAccessor *md_accessor,
+													CExpression *expr)
+{
+	CDummyConstDXLNodeEvaluator consteval(mp, md_accessor, m_iDefaultEvalValue);
+	CAutoRef<CConstExprEvaluatorDXL> evaluator(
+		GPOS_NEW(mp) CConstExprEvaluatorDXL(mp, md_accessor, &consteval));
+	CAutoRef<CExpression> result(evaluator->PexprEval(expr));
+	GPOS_RTL_ASSERT(CUtils::FScalarConst(result.Value()));
+	const IDatumInt4 *datum = dynamic_cast<const IDatumInt4 *>(
+		CScalarConst::PopConvert(result->Pop())->GetDatum());
+	GPOS_RTL_ASSERT(NULL != datum && !datum->IsNull() &&
+					datum->Value() == m_iDefaultEvalValue);
+}
+
+// SQL example: SELECT 42::integer = 42::integer;
+// The test checks that the original comparison check accepts it.
+GPOS_RESULT
+CConstExprEvaluatorDXLTest::EresUnittest_ConstantComparison()
+{
+	CTestUtils::CTestSetup testsetup;
+	CMemoryPool *mp = testsetup.Pmp();
+	CAutoRef<CExpression> comparison(CUtils::PexprScalarEqCmp(
+		mp, CUtils::PexprScalarConstInt4(mp, 42),
+		CUtils::PexprScalarConstInt4(mp, 42)));
+	GPOS_RTL_ASSERT(
+		CPredicateUtils::FCompareConstToConstIgnoreCast(comparison.Value()));
+	AssertEvaluatesToDefault(mp, testsetup.Pmda(), comparison.Value());
+	return GPOS_OK;
+}
+
+// SQL example: SELECT CAST(42::integer AS bigint) = 42::bigint;
+// The test constructs the cast node directly to avoid SQL constant folding.
+GPOS_RESULT
+CConstExprEvaluatorDXLTest::EresUnittest_ComparisonWithImmutableCast()
+{
+	CTestUtils::CTestSetup testsetup;
+	CMemoryPool *mp = testsetup.Pmp();
+	CMDAccessor *md_accessor = testsetup.Pmda();
+
+	// The int4-to-int8 cast uses a function and is not binary-coercible.
+	CExpression *cast_expr = CUtils::PexprCast(
+		mp, md_accessor, CUtils::PexprScalarConstInt4(mp, 42),
+		md_accessor->PtMDType<IMDTypeInt8>()->MDId());
+	CAutoRef<CExpression> comparison(CUtils::PexprScalarEqCmp(
+		mp, cast_expr, CUtils::PexprScalarConstInt8(mp, 42)));
+	GPOS_RTL_ASSERT(
+		!CPredicateUtils::FCompareConstToConstIgnoreCast(comparison.Value()));
+
+	AssertEvaluatesToDefault(mp, md_accessor, comparison.Value());
+	return GPOS_OK;
+}
+
+// SQL example: SELECT 42::integer;
+// The evaluator receives the standalone constant.
+GPOS_RESULT
+CConstExprEvaluatorDXLTest::EresUnittest_ImmutableConstant()
+{
+	CTestUtils::CTestSetup testsetup;
+	CMemoryPool *mp = testsetup.Pmp();
+	CAutoRef<CExpression> constant(CUtils::PexprScalarConstInt4(mp, 42));
+	AssertEvaluatesToDefault(mp, testsetup.Pmda(), constant.Value());
+	return GPOS_OK;
+}
+
+GPOS_RESULT
+CConstExprEvaluatorDXLTest::EvaluateColumnFreeFunction(OID func_oid)
+{
+	CTestUtils::CTestSetup testsetup;
+	CMemoryPool *mp = testsetup.Pmp();
+	CMDAccessor *md_accessor = testsetup.Pmda();
+	CDummyConstDXLNodeEvaluator consteval(mp, md_accessor, m_iDefaultEvalValue);
+	CAutoRef<CConstExprEvaluatorDXL> evaluator(
+		GPOS_NEW(mp) CConstExprEvaluatorDXL(mp, md_accessor, &consteval));
+
+	CAutoRef<IMDId> func_id(
+		GPOS_NEW(mp) CMDIdGPDB(IMDId::EmdidGeneral, func_oid));
+	const IMDFunction *function = md_accessor->RetrieveFunc(func_id.Value());
+	CWStringConst *name =
+		GPOS_NEW(mp) CWStringConst(mp, function->Mdname().GetMDName()->GetBuffer());
+	IMDId *return_type = function->GetResultTypeMdid();
+	return_type->AddRef();
+	CScalarFunc *scalar_func = GPOS_NEW(mp) CScalarFunc(
+		mp, func_id.Reset(), return_type, default_type_modifier, name,
+		false /*funcvariadic*/);
+	CAutoRef<CExpression> expr(GPOS_NEW(mp) CExpression(mp, scalar_func));
+
+	CAutoRef<CExpression> result(evaluator->PexprEval(expr.Value()));
+	return GPOS_OK;
+}
+
+// SQL example: SELECT pg_backend_pid();
+// The evaluator must reject the STABLE function.
+GPOS_RESULT
+CConstExprEvaluatorDXLTest::EresUnittest_StableFunction()
+{
+	return EvaluateColumnFreeFunction(2026 /*pg_backend_pid*/);
+}
+
+// SQL example: SELECT random();
+// The evaluator must reject the VOLATILE function.
+GPOS_RESULT
+CConstExprEvaluatorDXLTest::EresUnittest_VolatileFunction()
+{
+	return EvaluateColumnFreeFunction(1598 /*random*/);
 }
 
 // EOF
