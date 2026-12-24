@@ -74,10 +74,10 @@ CConstExprEvaluatorDXL::PexprEval(CExpression *pexpr)
 	GPOS_ASSERT(NULL != pexpr);
 
 	if (!(pexpr->Pop()->FScalar() &&
-		(CPredicateUtils::FCompareConstToConstIgnoreCast(pexpr) &&
-		  (0 == pexpr->DeriveUsedColumns()->Size() ||
-		   IMDFunction::EfsImmutable ==
-			   pexpr->DeriveScalarFunctionProperties()->Efs()))))
+	      (CPredicateUtils::FCompareConstToConstIgnoreCast(pexpr) ||
+	       (0 == pexpr->DeriveUsedColumns()->Size() &&
+	        IMDFunction::EfsImmutable ==
+	            pexpr->DeriveScalarFunctionProperties()->Efs()))))
 	{
 		GPOS_RAISE(gpopt::ExmaGPOPT, gpopt::ExmiEvalUnsupportedScalarExpr);
 	}
