@@ -2168,7 +2168,7 @@ performDtxProtocolCommitOnePhase(const char *gid)
 }
 
 /**
- * On the QD, run the Commit Prepared operation.
+ * On the QE, finish a transaction whose permissions were checked by the QD.
  */
 static void
 performDtxProtocolCommitPrepared(const char *gid, bool raiseErrorIfNotFound)
@@ -2185,7 +2185,9 @@ performDtxProtocolCommitPrepared(const char *gid, bool raiseErrorIfNotFound)
 	 */
 	PG_TRY();
 	{
-		FinishPreparedTransaction((char *) gid, /* isCommit */ true, raiseErrorIfNotFound);
+		FinishPreparedTransactionExtended(gid, /* isCommit */ true,
+										  raiseErrorIfNotFound,
+										  /* checkOwner */ false);
 	}
 	PG_CATCH();
 	{
@@ -2206,7 +2208,7 @@ performDtxProtocolCommitPrepared(const char *gid, bool raiseErrorIfNotFound)
 }
 
 /**
- * On the QD, run the Abort Prepared operation.
+ * On the QE, abort a transaction whose permissions were checked by the QD.
  */
 static void
 performDtxProtocolAbortPrepared(const char *gid, bool raiseErrorIfNotFound)
@@ -2221,7 +2223,9 @@ performDtxProtocolAbortPrepared(const char *gid, bool raiseErrorIfNotFound)
 	 */
 	PG_TRY();
 	{
-		FinishPreparedTransaction((char *) gid, /* isCommit */ false, raiseErrorIfNotFound);
+		FinishPreparedTransactionExtended(gid, /* isCommit */ false,
+										  raiseErrorIfNotFound,
+										  /* checkOwner */ false);
 	}
 	PG_CATCH();
 	{
