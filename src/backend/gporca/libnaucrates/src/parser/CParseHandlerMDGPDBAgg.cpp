@@ -89,6 +89,9 @@ CParseHandlerMDGPDBAgg::StartElement(const XMLCh *const,  // element_uri,
 				EdxltokenGPDBIsAggOrdered, EdxltokenGPDBAgg);
 		}
 
+		// FinalFuncVolatile is optional; older DXL files may omit it.
+		// If absent, keep the constructor's false default.
+		// Otherwise, convert the XML text to true or false.
 		const XMLCh *xml_str_final_func_volatile = attrs.getValue(
 			CDXLTokens::XmlstrToken(EdxltokenGPDBAggFinalFuncVolatile));
 		if (NULL != xml_str_final_func_volatile)

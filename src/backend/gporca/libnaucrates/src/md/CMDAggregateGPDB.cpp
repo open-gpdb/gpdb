@@ -152,6 +152,8 @@ CMDAggregateGPDB::Serialize(CXMLSerializer *xml_serializer) const
 			m_is_ordered);
 	}
 
+	// Preserve final-function volatility when metadata is saved in DXL.
+	// False is the default, so write this attribute only when it is true.
 	if (m_is_final_func_volatile)
 	{
 		xml_serializer->AddAttribute(

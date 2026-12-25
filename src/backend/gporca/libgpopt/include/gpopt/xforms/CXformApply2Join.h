@@ -80,8 +80,9 @@ private:
 		TApply *popApply = TApply::PopConvert(pexprApply->Pop());
 		CColRefArray *colref_array = popApply->PdrgPcrInner();
 		GPOS_ASSERT(NULL != colref_array);
-		// Scalar aggregate decorrelation can expose its aggregate columns and
-		// a match flag. Scalar correlated joins already support these outputs.
+		// PexprScalarAggApply may need SUM, COUNT and a match flag to compute
+		// one SQL result after the join. Keep all those internal columns if
+		// we fall back to correlated execution; do not require just one here.
 		GPOS_ASSERT(0 < colref_array->Size());
 		GPOS_ASSERT(
 			1 == colref_array->Size() ||

@@ -307,9 +307,10 @@ CSubqueryHandler::FProjectCountSubquery(CExpression *pexprSubquery,
 }
 
 
-// Return a scalar aggregate under scalar projections and, when requested,
-// HAVING filters. Quantified subqueries need exactly one row before they can
-// become scalar comparisons, so they must not skip filters here.
+// Find an aggregate without grouping keys, possibly below projections.
+// With fSkipHaving, also look below HAVING filters. This only finds the
+// aggregate: HAVING can still remove its row. IN/ANY callers leave this
+// false because replacing IN/ANY with a scalar comparison requires one row.
 static CExpression *
 PexprScalarGbAgg(CExpression *pexpr, BOOL fSkipHaving = false)
 {
@@ -328,9 +329,11 @@ PexprScalarGbAgg(CExpression *pexpr, BOOL fSkipHaving = false)
 }
 
 
-// A scalar aggregate returns one row even for an empty input. Decorrelation
-// adds the correlation keys to GROUP BY and can lose that row. Handle only a
-// single aggregation level here; other shapes retain correlated execution.
+// Check whether PexprScalarAggApply supports this expression.
+// An aggregate without grouping keys returns a row even on empty input
+// (e.g. COUNT returns 0). Adding correlation keys to GROUP BY can lose it.
+// We can restore that row for one aggregation level. Cases that need this
+// repair stay correlated if their shape is unsupported.
 static BOOL
 FCanDecorrelateScalarAgg(CExpression *pexprInner, CExpression *pexprGbAgg)
 {
@@ -353,6 +356,8 @@ FCanDecorrelateScalarAgg(CExpression *pexprInner, CExpression *pexprGbAgg)
 		CExpression *agg = (*(*agg_list)[ul])[0];
 		if (COperator::EopScalarAggFunc == agg->Pop()->Eopid())
 		{
+			// Support constant direct arguments, e.g. percentile_cont(0.5).
+			// Leave other expressions on the original execution path.
 			CExpression *direct_args = (*agg)[EaggfuncIndexDirectArgs];
 			for (ULONG arg = 0; arg < direct_args->Arity(); arg++)
 			{
@@ -370,6 +375,8 @@ FCanDecorrelateScalarAgg(CExpression *pexprInner, CExpression *pexprGbAgg)
 		if ((*pexpr)[1]->DeriveHasSubquery() ||
 			(*pexpr)[1]->DeriveHasNonScalarFunction())
 		{
+			// A subquery needs its own row-count checks. A set-returning
+			// function may add or remove rows. Do not pull either one up.
 			return false;
 		}
 	}
@@ -377,8 +384,9 @@ FCanDecorrelateScalarAgg(CExpression *pexprInner, CExpression *pexprGbAgg)
 }
 
 
-// Substitute already computed projection expressions without copying a
-// relational subtree. FCanDecorrelateScalarAgg excludes nested subqueries.
+// Replace columns in colrefs with the corresponding expressions in values.
+// For example, replace n in n + 1 with 0 for COUNT's empty-input result.
+// Copy only scalar expressions; the caller has ruled out nested subqueries.
 static CExpression *
 PexprSubstituteAggColumns(CMemoryPool *mp, CExpression *pexpr,
 						  CColRefArray *colrefs, CExpressionArray *values)
@@ -424,10 +432,12 @@ FMinMaxAgg(CExpression *project_elem)
 }
 
 
-// A bare built-in NULL-on-empty aggregate needs no missing-row repair.
-// Keep its existing decorrelation path, including subqueries in its input.
-// Nested scalar aggregates can themselves supply a row on empty input and
-// still require the general safety checks.
+// Recognize a single built-in MIN/MAX/SUM/AVG returned directly by GbAgg.
+// These return NULL on empty input, just as a missing LEFT JOIN match does.
+// Do not assume this for COALESCE(SUM(x), 0) or for user-defined aggregates.
+// false means "not proven here", not "must return a non-NULL value".
+// Nested scalar aggregates can supply a row even when their own input is
+// empty, so they still need the general checks.
 static BOOL
 FScalarAggReturnsNullOnEmpty(CExpression *pexprInner, const CColRef *colref)
 {
@@ -465,13 +475,16 @@ FScalarAggReturnsNullOnEmpty(CExpression *pexprInner, const CColRef *colref)
 }
 
 
-// Preserve the scalar aggregate's empty-input row and evaluate its projections
-// only for the requested outer rows. The real input can still be aggregated
-// once and joined by correlation key. When its empty result is not known, a
-// guarded SubPlan computes the original aggregate and projections over an empty
-// table when no group matches. HAVING is evaluated after restoring that row.
-// This uses the aggregate's actual semantics, including user-defined final
-// functions, rather than assuming that every non-count aggregate returns NULL.
+// Build an outer apply and restore the aggregate's result for a missing group.
+// For example, COALESCE(SUM(v), 0) returns 0 when no input rows match. After
+// grouping by the correlation key, there is no group for that key, so a plain
+// LEFT JOIN would give NULL instead.
+//
+// A flag tells "no group" apart from "a group whose result is NULL". For an
+// existing group, use its aggregate values. For a missing group, use known
+// empty-input values or a guarded SubPlan over an empty table. Evaluate
+// projections only for requested outer rows. Apply HAVING after computing
+// the aggregate result: it can remove the row, making the scalar result NULL.
 // Takes ownership of pexprOuter and pexprInner.
 static CExpression *
 PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
@@ -480,6 +493,9 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 {
 	CExpression *pexprGbAgg = PexprScalarGbAgg(pexprInner, true);
 	GPOS_ASSERT(FCanDecorrelateScalarAgg(pexprInner, pexprGbAgg));
+	// Build a second version of the aggregate over zero rows. Its local
+	// columns need new IDs to keep them separate from the original input.
+	// Outer references still point to the current outer row.
 	CColumnFactory *col_factory = COptCtxt::PoctxtFromTLS()->Pcf();
 	UlongToColRefMap *mapping = GPOS_NEW(mp) UlongToColRefMap(mp);
 	CColRefArray *empty_cols = GPOS_NEW(mp) CColRefArray(mp);
@@ -493,6 +509,8 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 	}
 	if (0 == empty_cols->Size())
 	{
+		// Give the empty table a dummy column when no input columns exist.
+		// The tuple array stays empty, so this does not add a row.
 		empty_cols->Append(col_factory->PcrCreate(
 			COptCtxt::PoctxtFromTLS()->Pmda()->PtMDType<IMDTypeBool>(),
 			default_type_modifier));
@@ -501,8 +519,8 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 		CExpression(mp, GPOS_NEW(mp) CLogicalConstTableGet(
 							mp, empty_cols, GPOS_NEW(mp) IDatum2dArray(mp)));
 
-	// Rebuild the empty aggregate, projections and filters from the bottom up,
-	// with fresh local columns. Keep outer references bound to the outer row.
+	// Save GbAgg and the nodes above it, then rebuild from bottom to top.
+	// This keeps the original order of the aggregate, projections and HAVING.
 	CExpressionArray *chain = GPOS_NEW(mp) CExpressionArray(mp);
 	for (CExpression *pexpr = pexprInner;; pexpr = (*pexpr)[0])
 	{
@@ -513,6 +531,8 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 			break;
 		}
 	}
+	// For a real group, remember how each output column is computed.
+	// Later projections and HAVING can refer to these earlier columns.
 	CColRefArray *defined = GPOS_NEW(mp) CColRefArray(mp);
 	CExpressionArray *matched = GPOS_NEW(mp) CExpressionArray(mp);
 	CExpression *having = NULL;
@@ -549,6 +569,8 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 					CScalarProjectElement::PopConvert(elem->Pop())->Pcr();
 				mapping->Insert(GPOS_NEW(mp) ULONG(pcr->Id()),
 								col_factory->PcrCreate(pcr));
+				// Keep aggregate outputs as columns. Expand the expressions
+				// above them so they can be evaluated after the join.
 				CExpression *value = pexpr == pexprGbAgg
 										 ? CUtils::PexprScalarIdent(mp, pcr)
 										 : PexprSubstituteAggColumns(
@@ -557,6 +579,8 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 				matched->Append(value);
 			}
 		}
+		// Copy this node for the empty-input branch. Unmapped outer
+		// references keep their original IDs.
 		pexprEmpty = GPOS_NEW(mp) CExpression(
 			mp, pexpr->Pop()->PopCopyWithRemappedColumns(mp, mapping, false),
 			pexprEmpty,
@@ -576,6 +600,9 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 	GPOS_ASSERT(NULL != matched_value);
 	if (NULL != having)
 	{
+		// False or NULL HAVING means no subquery row, hence a NULL result.
+		// IF also avoids evaluating the value for a rejected row, e.g.
+		// 100 / COUNT(*) when COUNT is 0 and HAVING requires COUNT > 0.
 		IMDId *type = colref->RetrieveType()->MDId();
 		type->AddRef();
 		matched_value = GPOS_NEW(mp) CExpression(
@@ -584,9 +611,10 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 									   colref->TypeModifier()));
 	}
 
-	// COUNT and MIN/MAX have known empty-input values. Substitute every
-	// aggregate output, including duplicate COUNTs used by SELECT and HAVING,
-	// before evaluating projections and filters for the missing group.
+	// COUNT is 0 and MIN/MAX are NULL on empty input. Substitute those values
+	// before evaluating projections and HAVING, e.g. COUNT(*) + 1 becomes 1.
+	// Replace all outputs, including duplicate COUNTs in SELECT and HAVING.
+	// If every value is known, no empty-input SubPlan is needed.
 	CExpression *known_empty_value = NULL;
 	CColRefArray *agg_cols = GPOS_NEW(mp) CColRefArray(mp);
 	CExpressionArray *empty_values = GPOS_NEW(mp) CExpressionArray(mp);
@@ -609,6 +637,8 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 		}
 		else
 		{
+			// Use the original aggregate's behavior rather than guess.
+			// A custom final function may return a value or raise an error.
 			all_known = false;
 			break;
 		}
@@ -626,6 +656,9 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 	defined->Release();
 	matched->Release();
 
+	// Mark real groups with TRUE. The outer join makes this flag NULL only
+	// when no group matches. An aggregate value cannot serve as this marker:
+	// an existing group can also have a NULL result.
 	pexprGbAgg->AddRef();
 	CExpression *with_flag = CUtils::PexprAddProjection(
 		mp, pexprGbAgg, CUtils::PexprScalarConstBool(mp, true));
@@ -640,8 +673,9 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 	CExpression *unmatched_value = known_empty_value;
 	if (NULL == unmatched_value)
 	{
-		// Gate above the aggregate: filtering its input would still finalize
-		// an empty aggregate even when a real group exists.
+		// Run the empty-input branch only when no real group matched.
+		// Put the guard above GbAgg. A filter below it would still let the
+		// aggregate produce its empty-input row even for a matched group.
 		pexprEmpty = CUtils::PexprLogicalSelect(
 			mp, pexprEmpty,
 			CUtils::PexprIsNull(mp, CUtils::PexprScalarIdent(mp, flag)));
@@ -655,6 +689,8 @@ PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
 	}
 	IMDId *type = colref->RetrieveType()->MDId();
 	type->AddRef();
+	// Choose by the match flag, not COALESCE: a real group's NULL result
+	// must stay NULL instead of being replaced by the empty-input value.
 	*ppexprValue = GPOS_NEW(mp)
 		CExpression(mp, GPOS_NEW(mp) CScalarIf(mp, type),
 					CUtils::PexprScalarIdent(mp, flag), matched_value,
@@ -692,12 +728,9 @@ FHasCorrelatedSelectAboveGbAgg(CExpression *pexpr)
 	if (COperator::EopLogicalSelect == pexpr->Pop()->Eopid() &&
 		pexpr->HasOuterRefs())
 	{
-		// The Select has outer references somewhere in its subtree.
-		// Check whether they originate from the filter (child 1) rather
-		// than from the logical child (child 0).  If the logical child has
-		// no outer refs but the Select as a whole does, the outer refs must
-		// come from the filter predicate — exactly the correlated-HAVING
-		// pattern we want to detect.
+		// If child 0 has no outer references, this Select's outer references
+		// must come from its filter (child 1). That is a correlated HAVING,
+		// rather than a correlated scan below the aggregate.
 		CExpression *pexprLogicalChild = (*pexpr)[0];
 		if (!pexprLogicalChild->HasOuterRefs() &&
 			CUtils::FHasScalarAgg(pexprLogicalChild))
@@ -805,6 +838,8 @@ FNullRejectingOnEachSubquery(CMemoryPool *mp, CExpression *pexprScalar,
 
 		CExpression *pexprNull =
 			PexprReplaceScalarSubqueryWithNull(mp, pexprScalar, pexpr);
+		// Check the expression tree without running the subquery. Only a
+		// result that cannot be TRUE lets us discard the outer row.
 		CScalar::EBoolEvalResult eber = CScalar::EberEvaluate(mp, pexprNull);
 		pexprNull->Release();
 		return CScalar::EberNull == eber || CScalar::EberFalse == eber ||
@@ -838,6 +873,8 @@ static BOOL
 FNullRejectingOnSubqueries(CMemoryPool *mp, CExpression *pexprScalar)
 {
 	COperator::EOperatorId eopid = pexprScalar->Pop()->Eopid();
+	// These nodes hold values or predicate lists, not a single filter.
+	// Do not infer that a NULL value lets us discard the whole outer row.
 	if (COperator::EopScalarProjectList == eopid ||
 		COperator::EopScalarProjectElement == eopid ||
 		COperator::EopScalarNAryJoinPredList == eopid)
@@ -935,15 +972,19 @@ CSubqueryHandler::Psd(CMemoryPool *mp, CExpression *pexprSubquery,
 			FProjectCountSubquery(pexprSubquery, psd->m_pcrCountAgg);
 	}
 
-	// QuantifiedToAgg has its own empty-input handling. Its generated
-	// aggregates and bare NULL-on-empty built-ins retain their existing paths.
+	// Grouping by correlation keys can lose the row that an aggregate returns
+	// on empty input. For example, COALESCE(SUM(x), 0) must still return 0.
+	// Mark cases whose empty-input result is not known to be NULL. This checks
+	// the expression's shape, not whether the input data is actually empty.
+	// Aggregates generated by QuantifiedToAgg already handle empty input.
 	BOOL fNeedsEmptyInputFix =
 		!CScalarSubquery::PopConvert(pexprSubquery->Pop())
 			 ->FGeneratedByQuantified() &&
 		psd->m_fHasOuterRefs && CUtils::FHasScalarAgg(pexprInner) &&
 		!FScalarAggReturnsNullOnEmpty(pexprInner, pcrSubquery);
 
-	// set flag for using subquery in a value context
+	// Value context keeps the outer row while we compute the subquery value,
+	// including the aggregate's value on empty input.
 	psd->m_fValueSubquery =
 		EsqctxtValue == esqctxt ||
 		(psd->m_fHasCountAgg && psd->m_fHasOuterRefs) || fNeedsEmptyInputFix;
@@ -957,9 +998,10 @@ CSubqueryHandler::Psd(CMemoryPool *mp, CExpression *pexprSubquery,
 		 !FCanDecorrelateScalarAgg(pexprInner,
 								 PexprScalarGbAgg(pexprInner, true))))
 	{
-		// A correlated HAVING above an uncorrelated COUNT must still be
-		// able to remove its row. Nested aggregates and subqueries also
-		// need their original evaluation and cardinality checks.
+		// HAVING may remove COUNT's row; the scalar result must then be NULL,
+		// not 0. Also keep correlated execution for shapes our repair cannot
+		// handle, such as nested aggregates. They use the current outer row's
+		// parameters instead of being rewritten into a join here.
 		psd->m_fCorrelatedExecution = true;
 	}
 
@@ -1014,6 +1056,8 @@ CSubqueryHandler::FRemoveScalarSubquery(CExpression *pexprOuter,
 	}
 
 	BOOL fSuccess = false;
+	// Pull up the expression above COUNT only when decorrelation is allowed.
+	// If Psd requests correlated execution, use the path below.
 	if (psd->m_fProjectCount && !psd->m_fCorrelatedExecution)
 	{
 		// count(*)/count(Any) produce '0' if their input is empty.
@@ -1314,8 +1358,11 @@ CSubqueryHandler::FCreateOuterApplyForScalarSubquery(
 		pexprGbAgg == pexprInner && 1 == (*pexprGbAgg)[1]->Arity() &&
 		CUtils::FHasCountAggMatchingColumn(pexprInner, colref, &count_gb);
 	BOOL fNullOnEmpty = FScalarAggReturnsNullOnEmpty(pexprInner, colref);
-	// Restore a missing group only when the aggregate input is correlated.
-	// Outer references confined to HAVING or projections need no such repair.
+	// Restore values such as COALESCE(SUM(x), 0) when no group matches an
+	// outer row. A plain outer join would supply NULL instead. Only a
+	// correlated aggregate input can lose a group this way; outer references
+	// in HAVING/projections alone need no repair. Single COUNT and bare
+	// NULL-on-empty built-ins use their existing paths below.
 	if (!popSubquery->FGeneratedByQuantified() &&
 		FCanDecorrelateScalarAgg(pexprInner, pexprGbAgg) &&
 		(*pexprGbAgg)[0]->HasOuterRefs() && !fSingleCount && !fNullOnEmpty)
@@ -1334,6 +1381,9 @@ CSubqueryHandler::FCreateOuterApplyForScalarSubquery(
 	BOOL fHasCountAggMatchingColumn = CUtils::FHasCountAggMatchingColumn(
 		(*pexprSubquery)[0], colref, &pgbAgg);
 
+	// Only a bare correlated COUNT needs the usual NULL-to-0 replacement.
+	// A COUNT row removed by HAVING must stay NULL. Generated quantified
+	// aggregates keep their existing special handling.
 	if (!fHasCountAggMatchingColumn ||
 		(!popSubquery->FGeneratedByQuantified() &&
 		 (!fSingleCount || !pexprInner->HasOuterRefs())))
@@ -2050,11 +2100,15 @@ CSubqueryHandler::FRemoveAnySubquery(CExpression *pexprOuter,
 
 	if (fOuterRefsUnderInner && CUtils::FHasScalarAgg(pexprInner))
 	{
-		// A scalar aggregate under scalar projections returns exactly one
-		// row, including on empty input. Evaluate that row before comparing
-		// it, preserving NULL versus false in value context as well.
+		// IN/ANY reaches this handler, not FRemoveScalarSubquery. If the
+		// aggregate returns exactly one row, make a scalar comparison and
+		// reuse that handler's empty-input handling. For example, with no
+		// matching input rows, 0 IN (SELECT COUNT(*) ...) must be TRUE:
+		// COUNT still returns one row containing 0.
+		// Do not skip HAVING here; it can remove that row.
 		if (FCanDecorrelateScalarAgg(pexprInner, PexprScalarGbAgg(pexprInner)))
 		{
+			// Reuse the original aggregate, not a QuantifiedToAgg helper.
 			pexprInner->AddRef();
 			CExpression *pexprScalarSubquery = GPOS_NEW(mp) CExpression(
 				mp,
@@ -2069,14 +2123,15 @@ CSubqueryHandler::FRemoveAnySubquery(CExpression *pexprOuter,
 			CExpression *pexprComparison = CUtils::PexprScalarCmp(
 				mp, pexprOuterScalar, pexprScalarSubquery,
 				*pScalarSubqAny->PstrOp(), mdid_op);
+			// Preserve NULL as a value until we evaluate the comparison.
 			BOOL fSuccess = FProcess(pexprOuter, pexprComparison, EsqctxtValue,
 									 ppexprNewOuter, ppexprResidualScalar);
 			pexprComparison->Release();
 			return fSuccess;
 		}
 
-		// HAVING, grouping and LIMIT can remove the aggregate row. ANY over
-		// no rows is false, whereas a scalar comparison would yield NULL.
+		// HAVING, GROUP BY or LIMIT can remove the row. Then 0 IN (subquery)
+		// is FALSE, while 0 = (scalar subquery) is NULL. Keep the ANY form.
 		// Nested aggregates/subqueries also keep their original execution.
 		return FCreateCorrelatedApplyForExistOrQuant(
 			mp, pexprOuter, pexprSubquery, esqctxt, ppexprNewOuter,
@@ -2668,11 +2723,11 @@ CSubqueryHandler::FRecursiveHandler(CExpression *pexprOuter,
 		esqctxt = EsqctxtValue;
 	}
 
-	// In a filter a scalar subquery is unnested into an inner apply, which
-	// drops the outer rows the subquery returns no row for. That is right
-	// only if the predicate cannot be true when the subquery is NULL, like
-	// "a > (SELECT ...)"; for "(SELECT ...) IS NULL" or
-	// "coalesce((SELECT ...), 0) = 0" those rows must be kept.
+	// Filter context can use an inner apply and lose the outer row when the
+	// subquery is empty. This is safe for "a > (SELECT ...)", which cannot
+	// be TRUE when the subquery is NULL. But "(SELECT ...) IS NULL" is TRUE
+	// in that case. Value context keeps the row to test the predicate.
+	// AND is checked one conjunct at a time during recursion below.
 	if (EsqctxtFilter == esqctxt && !CPredicateUtils::FAnd(pexprScalar) &&
 		!FNullRejectingOnSubqueries(mp, pexprScalar))
 	{

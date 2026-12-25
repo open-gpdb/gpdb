@@ -2052,6 +2052,9 @@ CUtils::FHasCountAgg(CExpression *pexpr,
 }
 
 
+// A scalar aggregate has no grouping keys and produces one row even on
+// empty input: COUNT(*) returns 0, built-in SUM returns NULL.
+// Search logical children; nested scalar subqueries are handled separately.
 BOOL
 CUtils::FHasScalarAgg(CExpression *pexpr)
 {

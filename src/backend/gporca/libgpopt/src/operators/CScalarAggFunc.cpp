@@ -30,6 +30,8 @@ CScalarAggFunc::DeriveFunctionProperties(CMemoryPool *mp,
 {
 	const IMDAggregate *mdagg =
 		COptCtxt::PoctxtFromTLS()->Pmda()->RetrieveAgg(m_pmdidAggFunc);
+	// The final function can have side effects, e.g. nextval().
+	// Mark the aggregate volatile so subquery handling preserves its calls.
 	IMDFunction::EFuncStbl stability = mdagg->IsFinalFuncVolatile()
 										 ? IMDFunction::EfsVolatile
 										 : IMDFunction::EfsImmutable;

@@ -636,6 +636,9 @@ gpdb::FlattenJoinAliasVar(Query *query, gpos::ULONG query_level)
 	return NULL;
 }
 
+// FINALFUNC turns the accumulated state into the aggregate result.
+// It can have side effects even when the aggregate arguments are constants.
+// Read that function's volatility. Return false if there is no FINALFUNC.
 bool
 gpdb::IsAggFinalFuncVolatile(Oid aggid)
 {

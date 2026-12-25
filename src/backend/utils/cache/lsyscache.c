@@ -3834,6 +3834,9 @@ lookup_aggregate(const char *aggname, Oid oidType, int nargs, bool builtin_only)
 		Oid oidProc = HeapTupleGetOid(htup);
 		Form_pg_proc proctuple = (Form_pg_proc) GETSTRUCT(htup);
 
+		// A matching name is not enough: pg_catalog can also contain user
+		// objects. Require a system OID as well before treating an aggregate
+		// as a built-in with known behavior, such as SUM returning NULL.
 		if (builtin_only &&
 			(proctuple->pronamespace != PG_CATALOG_NAMESPACE ||
 			 oidProc >= FirstNormalObjectId))

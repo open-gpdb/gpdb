@@ -89,9 +89,10 @@ CXformSimplifySubquery::FSimplifyQuantified(CMemoryPool *mp,
 {
 	GPOS_ASSERT(CUtils::FQuantifiedSubquery(pexprScalar->Pop()));
 
-	// Keep correlated scalar aggregates visible to CSubqueryHandler. Wrapping
-	// them in another aggregate hides the empty-input row that must be
-	// restored before evaluating the quantified comparison.
+	// Leave these aggregates for CSubqueryHandler. It must distinguish
+	// "COUNT returned 0" from "HAVING removed COUNT's row" before handling
+	// IN/ANY. QuantifiedToAgg would wrap the input in another aggregate and
+	// hide that distinction from the later subquery handling.
 	CExpression *pexprInner = (*pexprScalar)[0];
 	if (pexprInner->HasOuterRefs() && CUtils::FHasScalarAgg(pexprInner))
 	{
