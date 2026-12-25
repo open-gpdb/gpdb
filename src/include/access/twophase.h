@@ -90,6 +90,9 @@ extern void RemoveTwoPhaseFile(TransactionId xid, bool giveWarning);
 extern void CheckPointTwoPhase(XLogRecPtr redo_horizon);
 
 extern bool FinishPreparedTransaction(const char *gid, bool isCommit, bool raiseErrorIfNotFound);
+extern bool FinishPreparedTransactionExtended(const char *gid, bool isCommit,
+											  bool raiseErrorIfNotFound,
+											  bool checkOwner);
 
 extern void TwoPhaseAddPreparedTransactionInit(
 					        prepared_transaction_agg_state **ptas
