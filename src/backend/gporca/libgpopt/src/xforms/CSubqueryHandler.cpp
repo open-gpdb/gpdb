@@ -307,6 +307,604 @@ CSubqueryHandler::FProjectCountSubquery(CExpression *pexprSubquery,
 }
 
 
+// Find an aggregate without grouping keys, possibly below projections.
+// With fSkipHaving, also look below HAVING filters. This only finds the
+// aggregate: HAVING can still remove its row. IN/ANY callers leave this
+// false because replacing IN/ANY with a scalar comparison requires one row.
+static CExpression *
+PexprScalarGbAgg(CExpression *pexpr, BOOL fSkipHaving = false)
+{
+	while (COperator::EopLogicalProject == pexpr->Pop()->Eopid() ||
+		   (fSkipHaving &&
+			COperator::EopLogicalSelect == pexpr->Pop()->Eopid()))
+	{
+		pexpr = (*pexpr)[0];
+	}
+	if (COperator::EopLogicalGbAgg == pexpr->Pop()->Eopid() &&
+		0 == CLogicalGbAgg::PopConvert(pexpr->Pop())->Pdrgpcr()->Size())
+	{
+		return pexpr;
+	}
+	return NULL;
+}
+
+
+// Check whether PexprScalarAggApply supports this expression.
+// An aggregate without grouping keys returns a row even on empty input
+// (e.g. COUNT returns 0). Adding correlation keys to GROUP BY can lose it.
+// We can restore that row for one aggregation level. Cases that need this
+// repair stay correlated if their shape is unsupported.
+static BOOL
+FCanDecorrelateScalarAgg(CExpression *pexprInner, CExpression *pexprGbAgg)
+{
+	if (NULL == pexprGbAgg || CUtils::FHasScalarAgg((*pexprGbAgg)[0]) ||
+		CUtils::FHasSubqueryOrApply((*pexprGbAgg)[0]) ||
+		(*pexprGbAgg)[1]->DeriveHasSubquery())
+	{
+		return false;
+	}
+	if (!(*pexprGbAgg)[0]->DeriveOutputColumns()->ContainsAll(
+			(*pexprGbAgg)[1]->DeriveUsedColumns()))
+	{
+		// Aggregate arguments, including ordered-set direct arguments, can
+		// depend on the outer row and must retain their evaluation order.
+		return false;
+	}
+	CExpression *agg_list = (*pexprGbAgg)[1];
+	for (ULONG ul = 0; ul < agg_list->Arity(); ul++)
+	{
+		CExpression *agg = (*(*agg_list)[ul])[0];
+		if (COperator::EopScalarAggFunc == agg->Pop()->Eopid())
+		{
+			// Support constant direct arguments, e.g. percentile_cont(0.5).
+			// Leave other expressions on the original execution path.
+			CExpression *direct_args = (*agg)[EaggfuncIndexDirectArgs];
+			for (ULONG arg = 0; arg < direct_args->Arity(); arg++)
+			{
+				if (COperator::EopScalarConst !=
+					(*direct_args)[arg]->Pop()->Eopid())
+				{
+					return false;
+				}
+			}
+		}
+	}
+	for (CExpression *pexpr = pexprInner; pexpr != pexprGbAgg;
+		 pexpr = (*pexpr)[0])
+	{
+		if ((*pexpr)[1]->DeriveHasSubquery() ||
+			(*pexpr)[1]->DeriveHasNonScalarFunction())
+		{
+			// A subquery needs its own row-count checks. A set-returning
+			// function may add or remove rows. Do not pull either one up.
+			return false;
+		}
+	}
+	return true;
+}
+
+
+// Replace columns in colrefs with the corresponding expressions in values.
+// For example, replace n in n + 1 with 0 for COUNT's empty-input result.
+// Copy only scalar expressions; the caller has ruled out nested subqueries.
+static CExpression *
+PexprSubstituteAggColumns(CMemoryPool *mp, CExpression *pexpr,
+						  CColRefArray *colrefs, CExpressionArray *values)
+{
+	GPOS_CHECK_STACK_SIZE;
+	if (COperator::EopScalarIdent == pexpr->Pop()->Eopid())
+	{
+		const CColRef *colref = CScalarIdent::PopConvert(pexpr->Pop())->Pcr();
+		for (ULONG ul = 0; ul < colrefs->Size(); ul++)
+		{
+			if ((*colrefs)[ul] == colref)
+			{
+				(*values)[ul]->AddRef();
+				return (*values)[ul];
+			}
+		}
+	}
+	CExpressionArray *children = GPOS_NEW(mp) CExpressionArray(mp);
+	for (ULONG ul = 0; ul < pexpr->Arity(); ul++)
+	{
+		children->Append(
+			PexprSubstituteAggColumns(mp, (*pexpr)[ul], colrefs, values));
+	}
+	pexpr->Pop()->AddRef();
+	return GPOS_NEW(mp) CExpression(mp, pexpr->Pop(), children);
+}
+
+
+// Type metadata identifies the built-in MIN/MAX aggregates; their empty-input
+// result is NULL. Do not infer this for an arbitrary aggregate of the same type.
+static BOOL
+FMinMaxAgg(CExpression *project_elem)
+{
+	CExpression *agg = (*project_elem)[0];
+	if (COperator::EopScalarAggFunc != agg->Pop()->Eopid())
+	{
+		return false;
+	}
+	const CColRef *colref =
+		CScalarProjectElement::PopConvert(project_elem->Pop())->Pcr();
+	CScalarAggFunc *agg_func = CScalarAggFunc::PopConvert(agg->Pop());
+	return agg_func->IsMinMax(colref->RetrieveType());
+}
+
+
+// Recognize a single built-in MIN/MAX/SUM/AVG returned directly by GbAgg.
+// These return NULL on empty input, just as a missing LEFT JOIN match does.
+// Do not assume this for COALESCE(SUM(x), 0) or for user-defined aggregates.
+// false means "not proven here", not "must return a non-NULL value".
+// Nested scalar aggregates can supply a row even when their own input is
+// empty, so they still need the general checks.
+static BOOL
+FScalarAggReturnsNullOnEmpty(CExpression *pexprInner, const CColRef *colref)
+{
+	CExpression *pexprGbAgg = PexprScalarGbAgg(pexprInner);
+	if (NULL == pexprGbAgg || pexprGbAgg != pexprInner ||
+		1 != (*pexprGbAgg)[1]->Arity() ||
+		CUtils::FHasScalarAgg((*pexprGbAgg)[0]) ||
+		!(*pexprGbAgg)[0]->DeriveOutputColumns()->ContainsAll(
+			(*pexprGbAgg)[1]->DeriveUsedColumns()))
+	{
+		return false;
+	}
+	CExpression *elem = (*(*pexprGbAgg)[1])[0];
+	CExpression *agg = (*elem)[0];
+	if (CScalarProjectElement::PopConvert(elem->Pop())->Pcr() != colref ||
+		COperator::EopScalarAggFunc != agg->Pop()->Eopid())
+	{
+		return false;
+	}
+	if (FMinMaxAgg(elem))
+	{
+		return true;
+	}
+	CExpression *args = (*agg)[EaggfuncIndexArgs];
+	if (1 != args->Arity())
+	{
+		return false;
+	}
+	CMDAccessor *md_accessor = COptCtxt::PoctxtFromTLS()->Pmda();
+	const IMDType *arg_type = md_accessor->RetrieveType(
+		CScalar::PopConvert((*args)[0]->Pop())->MdidType());
+	IMDId *agg_mdid = CScalarAggFunc::PopConvert(agg->Pop())->MDId();
+	return agg_mdid->Equals(arg_type->GetMdidForAggType(IMDType::EaggSum)) ||
+		   agg_mdid->Equals(arg_type->GetMdidForAggType(IMDType::EaggAvg));
+}
+
+
+// Build an outer apply and restore the aggregate's result for a missing group.
+// For example, COALESCE(SUM(v), 0) returns 0 when no input rows match. After
+// grouping by the correlation key, there is no group for that key, so a plain
+// LEFT JOIN would give NULL instead.
+//
+// A flag tells "no group" apart from "a group whose result is NULL". For an
+// existing group, use its aggregate values. For a missing group, use known
+// empty-input values or a guarded SubPlan over an empty table. Evaluate
+// projections only for requested outer rows. Apply HAVING after computing
+// the aggregate result: it can remove the row, making the scalar result NULL.
+// Takes ownership of pexprOuter and pexprInner.
+static CExpression *
+PexprScalarAggApply(CMemoryPool *mp, CExpression *pexprOuter,
+					CExpression *pexprInner, const CColRef *colref,
+					CExpression **ppexprValue)
+{
+	CExpression *pexprGbAgg = PexprScalarGbAgg(pexprInner, true);
+	GPOS_ASSERT(FCanDecorrelateScalarAgg(pexprInner, pexprGbAgg));
+	// Build a second version of the aggregate over zero rows. Its local
+	// columns need new IDs to keep them separate from the original input.
+	// Outer references still point to the current outer row.
+	CColumnFactory *col_factory = COptCtxt::PoctxtFromTLS()->Pcf();
+	UlongToColRefMap *mapping = GPOS_NEW(mp) UlongToColRefMap(mp);
+	CColRefArray *empty_cols = GPOS_NEW(mp) CColRefArray(mp);
+	CColRefSetIter input_cols(*(*pexprGbAgg)[0]->DeriveOutputColumns());
+	while (input_cols.Advance())
+	{
+		CColRef *pcr = input_cols.Pcr();
+		CColRef *copy = col_factory->PcrCreate(pcr);
+		mapping->Insert(GPOS_NEW(mp) ULONG(pcr->Id()), copy);
+		empty_cols->Append(copy);
+	}
+	if (0 == empty_cols->Size())
+	{
+		// Give the empty table a dummy column when no input columns exist.
+		// The tuple array stays empty, so this does not add a row.
+		empty_cols->Append(col_factory->PcrCreate(
+			COptCtxt::PoctxtFromTLS()->Pmda()->PtMDType<IMDTypeBool>(),
+			default_type_modifier));
+	}
+	CExpression *pexprEmpty = GPOS_NEW(mp)
+		CExpression(mp, GPOS_NEW(mp) CLogicalConstTableGet(
+							mp, empty_cols, GPOS_NEW(mp) IDatum2dArray(mp)));
+
+	// Save GbAgg and the nodes above it, then rebuild from bottom to top.
+	// This keeps the original order of the aggregate, projections and HAVING.
+	CExpressionArray *chain = GPOS_NEW(mp) CExpressionArray(mp);
+	for (CExpression *pexpr = pexprInner;; pexpr = (*pexpr)[0])
+	{
+		pexpr->AddRef();
+		chain->Append(pexpr);
+		if (pexpr == pexprGbAgg)
+		{
+			break;
+		}
+	}
+	// For a real group, remember how each output column is computed.
+	// Later projections and HAVING can refer to these earlier columns.
+	CColRefArray *defined = GPOS_NEW(mp) CColRefArray(mp);
+	CExpressionArray *matched = GPOS_NEW(mp) CExpressionArray(mp);
+	CExpression *having = NULL;
+	for (ULONG pos = chain->Size(); 0 < pos; pos--)
+	{
+		CExpression *pexpr = (*chain)[pos - 1];
+		CExpression *project_list = (*pexpr)[1];
+		if (COperator::EopLogicalSelect == pexpr->Pop()->Eopid())
+		{
+			CExpression *predicate = PexprSubstituteAggColumns(
+				mp, project_list, defined, matched);
+			if (NULL == having)
+			{
+				having = predicate;
+			}
+			else
+			{
+				// A later filter is evaluated only if the earlier filters
+				// retained the row, including when one returned NULL.
+				CMDAccessor *md_accessor = COptCtxt::PoctxtFromTLS()->Pmda();
+				IMDId *bool_type = md_accessor->PtMDType<IMDTypeBool>()->MDId();
+				bool_type->AddRef();
+				having = GPOS_NEW(mp) CExpression(
+					mp, GPOS_NEW(mp) CScalarIf(mp, bool_type), having,
+					predicate, CUtils::PexprScalarConstBool(mp, false));
+			}
+		}
+		else
+		{
+			for (ULONG ul = 0; ul < project_list->Arity(); ul++)
+			{
+				CExpression *elem = (*project_list)[ul];
+				CColRef *pcr =
+					CScalarProjectElement::PopConvert(elem->Pop())->Pcr();
+				mapping->Insert(GPOS_NEW(mp) ULONG(pcr->Id()),
+								col_factory->PcrCreate(pcr));
+				// Keep aggregate outputs as columns. Expand the expressions
+				// above them so they can be evaluated after the join.
+				CExpression *value = pexpr == pexprGbAgg
+										 ? CUtils::PexprScalarIdent(mp, pcr)
+										 : PexprSubstituteAggColumns(
+											   mp, (*elem)[0], defined, matched);
+				defined->Append(pcr);
+				matched->Append(value);
+			}
+		}
+		// Copy this node for the empty-input branch. Unmapped outer
+		// references keep their original IDs.
+		pexprEmpty = GPOS_NEW(mp) CExpression(
+			mp, pexpr->Pop()->PopCopyWithRemappedColumns(mp, mapping, false),
+			pexprEmpty,
+			project_list->PexprCopyWithRemappedColumns(mp, mapping, false));
+	}
+	const CColRef *empty_value = CUtils::PcrRemap(colref, mapping, true);
+	CExpression *matched_value = NULL;
+	for (ULONG ul = 0; ul < defined->Size(); ul++)
+	{
+		if ((*defined)[ul] == colref)
+		{
+			matched_value = (*matched)[ul];
+			matched_value->AddRef();
+			break;
+		}
+	}
+	GPOS_ASSERT(NULL != matched_value);
+	if (NULL != having)
+	{
+		// False or NULL HAVING means no subquery row, hence a NULL result.
+		// IF also avoids evaluating the value for a rejected row, e.g.
+		// 100 / COUNT(*) when COUNT is 0 and HAVING requires COUNT > 0.
+		IMDId *type = colref->RetrieveType()->MDId();
+		type->AddRef();
+		matched_value = GPOS_NEW(mp) CExpression(
+			mp, GPOS_NEW(mp) CScalarIf(mp, type), having, matched_value,
+			CUtils::PexprScalarConstNull(mp, colref->RetrieveType(),
+									   colref->TypeModifier()));
+	}
+
+	// COUNT is 0 and MIN/MAX are NULL on empty input. Substitute those values
+	// before evaluating projections and HAVING, e.g. COUNT(*) + 1 becomes 1.
+	// Replace all outputs, including duplicate COUNTs in SELECT and HAVING.
+	// If every value is known, no empty-input SubPlan is needed.
+	CExpression *known_empty_value = NULL;
+	CColRefArray *agg_cols = GPOS_NEW(mp) CColRefArray(mp);
+	CExpressionArray *empty_values = GPOS_NEW(mp) CExpressionArray(mp);
+	CExpression *agg_list = (*pexprGbAgg)[1];
+	BOOL all_known = true;
+	for (ULONG ul = 0; ul < agg_list->Arity(); ul++)
+	{
+		CExpression *elem = (*agg_list)[ul];
+		CColRef *agg_col =
+			CScalarProjectElement::PopConvert(elem->Pop())->Pcr();
+		CColRef *count_col = NULL;
+		if (CUtils::FCountAggProjElem(elem, &count_col))
+		{
+			empty_values->Append(CUtils::PexprScalarConstInt8(mp, 0));
+		}
+		else if (FMinMaxAgg(elem))
+		{
+			empty_values->Append(CUtils::PexprScalarConstNull(
+				mp, agg_col->RetrieveType(), agg_col->TypeModifier()));
+		}
+		else
+		{
+			// Use the original aggregate's behavior rather than guess.
+			// A custom final function may return a value or raise an error.
+			all_known = false;
+			break;
+		}
+		agg_cols->Append(agg_col);
+	}
+	if (all_known)
+	{
+		known_empty_value = PexprSubstituteAggColumns(
+			mp, matched_value, agg_cols, empty_values);
+	}
+	agg_cols->Release();
+	empty_values->Release();
+	chain->Release();
+	mapping->Release();
+	defined->Release();
+	matched->Release();
+
+	// Mark real groups with TRUE. The outer join makes this flag NULL only
+	// when no group matches. An aggregate value cannot serve as this marker:
+	// an existing group can also have a NULL result.
+	pexprGbAgg->AddRef();
+	CExpression *with_flag = CUtils::PexprAddProjection(
+		mp, pexprGbAgg, CUtils::PexprScalarConstBool(mp, true));
+	const CColRef *flag =
+		CScalarProjectElement::PopConvert((*(*with_flag)[1])[0]->Pop())->Pcr();
+	pexprInner->Release();
+	CExpression *result = CUtils::PexprLogicalApply<CLogicalLeftOuterApply>(
+		mp, pexprOuter, with_flag,
+		with_flag->DeriveOutputColumns()->Pdrgpcr(mp),
+		COperator::EopScalarSubquery);
+
+	CExpression *unmatched_value = known_empty_value;
+	if (NULL == unmatched_value)
+	{
+		// Run the empty-input branch only when no real group matched.
+		// Put the guard above GbAgg. A filter below it would still let the
+		// aggregate produce its empty-input row even for a matched group.
+		pexprEmpty = CUtils::PexprLogicalSelect(
+			mp, pexprEmpty,
+			CUtils::PexprIsNull(mp, CUtils::PexprScalarIdent(mp, flag)));
+		result = CUtils::PexprLogicalApply<CLogicalLeftOuterCorrelatedApply>(
+			mp, result, pexprEmpty, empty_value, COperator::EopScalarSubquery);
+		unmatched_value = CUtils::PexprScalarIdent(mp, empty_value);
+	}
+	else
+	{
+		pexprEmpty->Release();
+	}
+	IMDId *type = colref->RetrieveType()->MDId();
+	type->AddRef();
+	// Choose by the match flag, not COALESCE: a real group's NULL result
+	// must stay NULL instead of being replaced by the empty-input value.
+	*ppexprValue = GPOS_NEW(mp)
+		CExpression(mp, GPOS_NEW(mp) CScalarIf(mp, type),
+					CUtils::PexprScalarIdent(mp, flag), matched_value,
+					unmatched_value);
+	return result;
+}
+
+
+//---------------------------------------------------------------------------
+//	@function:
+//		FHasCorrelatedSelectAboveGbAgg
+//
+//	@doc:
+//		Return true if pexpr has a CLogicalSelect with outer references in its
+//		filter predicate that sits above a GROUP BY () aggregate.  This pattern
+//		arises when a correlated scalar subquery has a correlated HAVING clause,
+//		e.g. "SELECT count(*) FROM t GROUP BY () HAVING outer_col".
+//
+//		When such a pattern exists the scalar subquery must NOT be decorrelated
+//		with COALESCE(count,0) semantics: if the HAVING condition is false the
+//		subquery should return NULL (no rows), not 0.
+//
+//---------------------------------------------------------------------------
+static BOOL
+FHasCorrelatedSelectAboveGbAgg(CExpression *pexpr)
+{
+	// Stop recursion at a GbAgg boundary: we are looking for a Select
+	// that sits *above* a GbAgg, so once we reach the GbAgg there is
+	// nothing more to check in this branch.
+	if (COperator::EopLogicalGbAgg == pexpr->Pop()->Eopid())
+	{
+		return false;
+	}
+
+	if (COperator::EopLogicalSelect == pexpr->Pop()->Eopid() &&
+		pexpr->HasOuterRefs())
+	{
+		// If child 0 has no outer references, this Select's outer references
+		// must come from its filter (child 1). That is a correlated HAVING,
+		// rather than a correlated scan below the aggregate.
+		CExpression *pexprLogicalChild = (*pexpr)[0];
+		if (!pexprLogicalChild->HasOuterRefs() &&
+			CUtils::FHasScalarAgg(pexprLogicalChild))
+		{
+			return true;
+		}
+	}
+
+	// Recurse into logical children only.
+	const ULONG arity = pexpr->Arity();
+	for (ULONG ul = 0; ul < arity; ul++)
+	{
+		CExpression *pexprChild = (*pexpr)[ul];
+		if (pexprChild->Pop()->FLogical() &&
+			FHasCorrelatedSelectAboveGbAgg(pexprChild))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+
+//---------------------------------------------------------------------------
+//	@function:
+//		PexprReplaceScalarSubqueryWithNull
+//
+//	@doc:
+//		Return a copy with the selected scalar subquery replaced by a NULL
+//		of its type, leaving all other subqueries unknown
+//
+//---------------------------------------------------------------------------
+static CExpression *
+PexprReplaceScalarSubqueryWithNull(CMemoryPool *mp, CExpression *pexpr,
+								   CExpression *pexprSubquery)
+{
+	GPOS_CHECK_STACK_SIZE;
+
+	COperator *pop = pexpr->Pop();
+	if (pexpr == pexprSubquery)
+	{
+		CMDAccessor *md_accessor = COptCtxt::PoctxtFromTLS()->Pmda();
+		CScalarSubquery *popSubquery = CScalarSubquery::PopConvert(pop);
+		return CUtils::PexprScalarConstNull(
+			mp, md_accessor->RetrieveType(popSubquery->MdidType()),
+			popSubquery->Pcr()->TypeModifier());
+	}
+
+	const ULONG arity = pexpr->Arity();
+	if (0 == arity)
+	{
+		pexpr->AddRef();
+		return pexpr;
+	}
+
+	CExpressionArray *pdrgpexprChildren = GPOS_NEW(mp) CExpressionArray(mp);
+	for (ULONG ul = 0; ul < arity; ul++)
+	{
+		CExpression *pexprChild = (*pexpr)[ul];
+		if (pexprChild->Pop()->FScalar())
+		{
+			pdrgpexprChildren->Append(
+				PexprReplaceScalarSubqueryWithNull(mp, pexprChild,
+												  pexprSubquery));
+		}
+		else
+		{
+			pexprChild->AddRef();
+			pdrgpexprChildren->Append(pexprChild);
+		}
+	}
+	pop->AddRef();
+	return GPOS_NEW(mp) CExpression(mp, pop, pdrgpexprChildren);
+}
+
+
+// Reject NULL from each subquery individually.  Replacing all subqueries
+// at once is insufficient: COALESCE(sq1, sq2) can be non-NULL when either
+// one is NULL, even though it is NULL when both are NULL. A subquery known
+// to be nonempty needs no NULL-rejection check: an inner apply cannot drop
+// an outer row for it.
+static BOOL
+FNullRejectingOnEachSubquery(CMemoryPool *mp, CExpression *pexprScalar,
+							   CExpression *pexpr)
+{
+	GPOS_CHECK_STACK_SIZE;
+
+	if (COperator::EopScalarSubquery == pexpr->Pop()->Eopid())
+	{
+		// A constant table with one row, e.g. (SELECT 1), cannot lose an
+		// outer row through an empty result. Keep its existing context;
+		// changing it to Value would unnecessarily introduce an outer join.
+		CExpression *pexprInner = (*pexpr)[0];
+		while (COperator::EopLogicalProject == pexprInner->Pop()->Eopid() &&
+			   !(*pexprInner)[1]->DeriveHasNonScalarFunction())
+		{
+			pexprInner = (*pexprInner)[0];
+		}
+		if (COperator::EopLogicalConstTableGet == pexprInner->Pop()->Eopid() &&
+			1 == CLogicalConstTableGet::PopConvert(pexprInner->Pop())
+					 ->Pdrgpdrgpdatum()->Size())
+		{
+			return true;
+		}
+
+		CExpression *pexprNull =
+			PexprReplaceScalarSubqueryWithNull(mp, pexprScalar, pexpr);
+		// Check the expression tree without running the subquery. Only a
+		// result that cannot be TRUE lets us discard the outer row.
+		CScalar::EBoolEvalResult eber = CScalar::EberEvaluate(mp, pexprNull);
+		pexprNull->Release();
+		return CScalar::EberNull == eber || CScalar::EberFalse == eber ||
+			   CScalar::EberNotTrue == eber;
+	}
+
+	for (ULONG ul = 0; ul < pexpr->Arity(); ul++)
+	{
+		if ((*pexpr)[ul]->Pop()->FScalar() &&
+			!FNullRejectingOnEachSubquery(mp, pexprScalar, (*pexpr)[ul]))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+
+//---------------------------------------------------------------------------
+//	@function:
+//		FNullRejectingOnSubqueries
+//
+//	@doc:
+//		Return true if the boolean scalar expression cannot be true when any
+//		one of its scalar subqueries returns NULL, e.g. "a > (SELECT ...)", but not
+//		"(SELECT ...) IS NULL" or "coalesce((SELECT ...), 0) = 0". Subqueries
+//		known to be nonempty are also safe to retain in the filter context.
+//
+//---------------------------------------------------------------------------
+static BOOL
+FNullRejectingOnSubqueries(CMemoryPool *mp, CExpression *pexprScalar)
+{
+	COperator::EOperatorId eopid = pexprScalar->Pop()->Eopid();
+	// These nodes hold values or predicate lists, not a single filter.
+	// Do not infer that a NULL value lets us discard the whole outer row.
+	if (COperator::EopScalarProjectList == eopid ||
+		COperator::EopScalarProjectElement == eopid ||
+		COperator::EopScalarNAryJoinPredList == eopid)
+	{
+		return false;
+	}
+
+	// These nodes group operands and have no result type of their own.
+	// Their enclosing predicate has already been checked; do not call
+	// MdidType(), which asserts for both operators.
+	if (COperator::EopScalarArrayRefIndexList == eopid ||
+		COperator::EopScalarSwitchCase == eopid)
+	{
+		return true;
+	}
+
+	// only a boolean expression can be the predicate, its operands are
+	// covered by the check on the predicate itself
+	CMDAccessor *md_accessor = COptCtxt::PoctxtFromTLS()->Pmda();
+	IMDId *mdid_type = CScalar::PopConvert(pexprScalar->Pop())->MdidType();
+	if (NULL == mdid_type ||
+		!mdid_type->Equals(md_accessor->PtMDType<IMDTypeBool>()->MDId()))
+	{
+		return true;
+	}
+
+	return FNullRejectingOnEachSubquery(mp, pexprScalar, pexprScalar);
+}
+
+
 //---------------------------------------------------------------------------
 //	@function:
 //		CSubqueryHandler::SSubqueryDesc::SetCorrelatedExecution
@@ -374,12 +972,38 @@ CSubqueryHandler::Psd(CMemoryPool *mp, CExpression *pexprSubquery,
 			FProjectCountSubquery(pexprSubquery, psd->m_pcrCountAgg);
 	}
 
-	// set flag for using subquery in a value context
-	psd->m_fValueSubquery = EsqctxtValue == esqctxt ||
-							(psd->m_fHasCountAgg && psd->m_fHasOuterRefs);
+	// Grouping by correlation keys can lose the row that an aggregate returns
+	// on empty input. For example, COALESCE(SUM(x), 0) must still return 0.
+	// Mark cases whose empty-input result is not known to be NULL. This checks
+	// the expression's shape, not whether the input data is actually empty.
+	// Aggregates generated by QuantifiedToAgg already handle empty input.
+	BOOL fNeedsEmptyInputFix =
+		!CScalarSubquery::PopConvert(pexprSubquery->Pop())
+			 ->FGeneratedByQuantified() &&
+		psd->m_fHasOuterRefs && CUtils::FHasScalarAgg(pexprInner) &&
+		!FScalarAggReturnsNullOnEmpty(pexprInner, pcrSubquery);
+
+	// Value context keeps the outer row while we compute the subquery value,
+	// including the aggregate's value on empty input.
+	psd->m_fValueSubquery =
+		EsqctxtValue == esqctxt ||
+		(psd->m_fHasCountAgg && psd->m_fHasOuterRefs) || fNeedsEmptyInputFix;
 
 	// set flag of correlated execution
 	psd->SetCorrelatedExecution();
+
+	if ((psd->m_fHasCountAgg && psd->m_fHasOuterRefs &&
+		 FHasCorrelatedSelectAboveGbAgg(pexprInner)) ||
+		(fNeedsEmptyInputFix &&
+		 !FCanDecorrelateScalarAgg(pexprInner,
+								 PexprScalarGbAgg(pexprInner, true))))
+	{
+		// HAVING may remove COUNT's row; the scalar result must then be NULL,
+		// not 0. Also keep correlated execution for shapes our repair cannot
+		// handle, such as nested aggregates. They use the current outer row's
+		// parameters instead of being rewritten into a join here.
+		psd->m_fCorrelatedExecution = true;
+	}
 
 	return psd;
 }
@@ -432,10 +1056,11 @@ CSubqueryHandler::FRemoveScalarSubquery(CExpression *pexprOuter,
 	}
 
 	BOOL fSuccess = false;
+	// Pull up the expression above COUNT only when decorrelation is allowed.
+	// If Psd requests correlated execution, use the path below.
 	if (psd->m_fProjectCount && !psd->m_fCorrelatedExecution)
 	{
-		// count(*)/count(Any) have special semantics: they produce '0' if their input is empty,
-		// all other agg functions produce 'NULL' if their input is empty
+		// count(*)/count(Any) produce '0' if their input is empty.
 
 		// for subqueries of the form (SELECT 'abc' || count(*) from X where x.i=outer.i),
 		// we first create a LeftOuterApply expression to compute 'count' value and replace NULL
@@ -727,6 +1352,26 @@ CSubqueryHandler::FCreateOuterApplyForScalarSubquery(
 	const CColRef *colref = popSubquery->Pcr();
 	BOOL fSuccess = true;
 
+	CExpression *pexprGbAgg = PexprScalarGbAgg(pexprInner, true);
+	const CLogicalGbAgg *count_gb = NULL;
+	BOOL fSingleCount =
+		pexprGbAgg == pexprInner && 1 == (*pexprGbAgg)[1]->Arity() &&
+		CUtils::FHasCountAggMatchingColumn(pexprInner, colref, &count_gb);
+	BOOL fNullOnEmpty = FScalarAggReturnsNullOnEmpty(pexprInner, colref);
+	// Restore values such as COALESCE(SUM(x), 0) when no group matches an
+	// outer row. A plain outer join would supply NULL instead. Only a
+	// correlated aggregate input can lose a group this way; outer references
+	// in HAVING/projections alone need no repair. Single COUNT and bare
+	// NULL-on-empty built-ins use their existing paths below.
+	if (!popSubquery->FGeneratedByQuantified() &&
+		FCanDecorrelateScalarAgg(pexprInner, pexprGbAgg) &&
+		(*pexprGbAgg)[0]->HasOuterRefs() && !fSingleCount && !fNullOnEmpty)
+	{
+		*ppexprNewOuter = PexprScalarAggApply(mp, pexprOuter, pexprInner,
+											  colref, ppexprResidualScalar);
+		return true;
+	}
+
 	// generate an outer apply between outer expression and the relational child of scalar subquery
 	CExpression *pexprLeftOuterApply =
 		CUtils::PexprLogicalApply<CLogicalLeftOuterApply>(
@@ -736,7 +1381,12 @@ CSubqueryHandler::FCreateOuterApplyForScalarSubquery(
 	BOOL fHasCountAggMatchingColumn = CUtils::FHasCountAggMatchingColumn(
 		(*pexprSubquery)[0], colref, &pgbAgg);
 
-	if (!fHasCountAggMatchingColumn)
+	// Only a bare correlated COUNT needs the usual NULL-to-0 replacement.
+	// A COUNT row removed by HAVING must stay NULL. Generated quantified
+	// aggregates keep their existing special handling.
+	if (!fHasCountAggMatchingColumn ||
+		(!popSubquery->FGeneratedByQuantified() &&
+		 (!fSingleCount || !pexprInner->HasOuterRefs())))
 	{
 		// residual scalar uses the scalar subquery column
 		*ppexprNewOuter = pexprLeftOuterApply;
@@ -752,7 +1402,8 @@ CSubqueryHandler::FCreateOuterApplyForScalarSubquery(
 	*ppexprNewOuter = pexprPrj;
 
 	BOOL fGeneratedByQuantified = popSubquery->FGeneratedByQuantified();
-	if (fGeneratedByQuantified)
+	if (fGeneratedByQuantified ||
+		(fHasCountAggMatchingColumn && 0 == pgbAgg->Pdrgpcr()->Size()))
 	{
 		CMDAccessor *md_accessor = COptCtxt::PoctxtFromTLS()->Pmda();
 		const IMDTypeInt8 *pmdtypeint8 = md_accessor->PtMDType<IMDTypeInt8>();
@@ -763,17 +1414,27 @@ CSubqueryHandler::FCreateOuterApplyForScalarSubquery(
 						CUtils::PexprScalarIdent(mp, pcrComputed),
 						CUtils::PexprScalarConstInt8(mp, 0 /*val*/));
 
-		// we produce Null if count(*) value is -1,
-		// this case can only occur when transforming quantified subquery to
-		// count(*) subquery using CXformSimplifySubquery
-		pmdidInt8->AddRef();
-		*ppexprResidualScalar = GPOS_NEW(mp) CExpression(
-			mp, GPOS_NEW(mp) CScalarIf(mp, pmdidInt8),
-			CUtils::PexprScalarEqCmp(
-				mp, pcrComputed,
-				CUtils::PexprScalarConstInt8(mp, -1 /*value*/)),
-			CUtils::PexprScalarConstInt8(mp, 0 /*value*/, true /*is_null*/),
-			pexprCoalesce);
+		if (fGeneratedByQuantified)
+		{
+			// we produce Null if count(*) value is -1,
+			// this case can only occur when transforming quantified subquery to
+			// count(*) subquery using CXformSimplifySubquery
+			pmdidInt8->AddRef();
+			*ppexprResidualScalar = GPOS_NEW(mp) CExpression(
+				mp, GPOS_NEW(mp) CScalarIf(mp, pmdidInt8),
+				CUtils::PexprScalarEqCmp(
+					mp, pcrComputed,
+					CUtils::PexprScalarConstInt8(mp, -1 /*value*/)),
+				CUtils::PexprScalarConstInt8(mp, 0 /*value*/, true /*is_null*/),
+				pexprCoalesce);
+		}
+		else
+		{
+			// count(*) value can either be NULL (if produced by a lower outer join), or some value >= 0,
+			// we return coalesce(count(*), 0) in this case
+
+			*ppexprResidualScalar = pexprCoalesce;
+		}
 
 		return fSuccess;
 	}
@@ -1437,6 +2098,46 @@ CSubqueryHandler::FRemoveAnySubquery(CExpression *pexprOuter,
 		CScalarSubqueryAny::PopConvert(pexprSubquery->Pop())->Pcr();
 	COperator::EOperatorId eopidSubq = pexprSubquery->Pop()->Eopid();
 
+	if (fOuterRefsUnderInner && CUtils::FHasScalarAgg(pexprInner))
+	{
+		// IN/ANY reaches this handler, not FRemoveScalarSubquery. If the
+		// aggregate returns exactly one row, make a scalar comparison and
+		// reuse that handler's empty-input handling. For example, with no
+		// matching input rows, 0 IN (SELECT COUNT(*) ...) must be TRUE:
+		// COUNT still returns one row containing 0.
+		// Do not skip HAVING here; it can remove that row.
+		if (FCanDecorrelateScalarAgg(pexprInner, PexprScalarGbAgg(pexprInner)))
+		{
+			// Reuse the original aggregate, not a QuantifiedToAgg helper.
+			pexprInner->AddRef();
+			CExpression *pexprScalarSubquery = GPOS_NEW(mp) CExpression(
+				mp,
+				GPOS_NEW(mp)
+					CScalarSubquery(mp, colref, false /*fGeneratedByExist*/,
+									false /*fGeneratedByQuantified*/),
+				pexprInner);
+			CExpression *pexprOuterScalar = (*pexprSubquery)[1];
+			pexprOuterScalar->AddRef();
+			IMDId *mdid_op = pScalarSubqAny->MdIdOp();
+			mdid_op->AddRef();
+			CExpression *pexprComparison = CUtils::PexprScalarCmp(
+				mp, pexprOuterScalar, pexprScalarSubquery,
+				*pScalarSubqAny->PstrOp(), mdid_op);
+			// Preserve NULL as a value until we evaluate the comparison.
+			BOOL fSuccess = FProcess(pexprOuter, pexprComparison, EsqctxtValue,
+									 ppexprNewOuter, ppexprResidualScalar);
+			pexprComparison->Release();
+			return fSuccess;
+		}
+
+		// HAVING, GROUP BY or LIMIT can remove the row. Then 0 IN (subquery)
+		// is FALSE, while 0 = (scalar subquery) is NULL. Keep the ANY form.
+		// Nested aggregates/subqueries also keep their original execution.
+		return FCreateCorrelatedApplyForExistOrQuant(
+			mp, pexprOuter, pexprSubquery, esqctxt, ppexprNewOuter,
+			ppexprResidualScalar);
+	}
+
 	// build subquery quantified comparison
 	CExpression *pexprResult = NULL;
 	CExpression *pexprPredicate =
@@ -2019,6 +2720,17 @@ CSubqueryHandler::FRecursiveHandler(CExpression *pexprOuter,
 		COperator::EopScalarProjectElement == popScalar->Eopid())
 	{
 		// set subquery context to Value
+		esqctxt = EsqctxtValue;
+	}
+
+	// Filter context can use an inner apply and lose the outer row when the
+	// subquery is empty. This is safe for "a > (SELECT ...)", which cannot
+	// be TRUE when the subquery is NULL. But "(SELECT ...) IS NULL" is TRUE
+	// in that case. Value context keeps the row to test the predicate.
+	// AND is checked one conjunct at a time during recursion below.
+	if (EsqctxtFilter == esqctxt && !CPredicateUtils::FAnd(pexprScalar) &&
+		!FNullRejectingOnSubqueries(mp, pexprScalar))
+	{
 		esqctxt = EsqctxtValue;
 	}
 

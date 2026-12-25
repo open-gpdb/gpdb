@@ -21,6 +21,7 @@
 #include "access/hash.h"
 #include "access/htup_details.h"
 #include "access/nbtree.h"
+#include "access/transam.h"
 #include "bootstrap/bootstrap.h"
 #include "catalog/heap.h"                   /* SystemAttributeDefinition() */
 #include "catalog/pg_aggregate.h"
@@ -3814,9 +3815,9 @@ aggregate_exists(Oid oid)
 	return SearchSysCacheExists(AGGFNOID, oid, 0, 0, 0);
 }
 
-// Get oid of aggregate with given name and argument type
-Oid
-get_aggregate(const char *aggname, Oid oidType, int nargs)
+// Shared implementation for general and built-in-only aggregate lookups.
+static Oid
+lookup_aggregate(const char *aggname, Oid oidType, int nargs, bool builtin_only)
 {
 	CatCList   *catlist;
 	int			i;
@@ -3832,6 +3833,16 @@ get_aggregate(const char *aggname, Oid oidType, int nargs)
 		HeapTuple htup = &catlist->members[i]->tuple;
 		Oid oidProc = HeapTupleGetOid(htup);
 		Form_pg_proc proctuple = (Form_pg_proc) GETSTRUCT(htup);
+
+		// A matching name is not enough: pg_catalog can also contain user
+		// objects. Require a system OID as well before treating an aggregate
+		// as a built-in with known behavior, such as SUM returning NULL.
+		if (builtin_only &&
+			(proctuple->pronamespace != PG_CATALOG_NAMESPACE ||
+			 oidProc >= FirstNormalObjectId))
+		{
+			continue;
+		}
 
 		// skip functions with the wrong number of type of arguments
 		if (nargs != (int) proctuple->pronargs || oidType != proctuple->proargtypes.values[0])
@@ -3849,6 +3860,20 @@ get_aggregate(const char *aggname, Oid oidType, int nargs)
 	ReleaseSysCacheList(catlist);
 
 	return oidResult;
+}
+
+// Get oid of an aggregate, including aggregates supplied by extensions.
+Oid
+get_aggregate(const char *aggname, Oid oidType, int nargs)
+{
+	return lookup_aggregate(aggname, oidType, nargs, false);
+}
+
+// Type metadata must not identify a same-named user aggregate as a built-in.
+Oid
+get_builtin_aggregate(const char *aggname, Oid oidType, int nargs)
+{
+	return lookup_aggregate(aggname, oidType, nargs, true);
 }
 
 /*

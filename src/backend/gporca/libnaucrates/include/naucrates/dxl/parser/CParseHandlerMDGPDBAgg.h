@@ -57,6 +57,8 @@ private:
 	// can we use hash aggregation to compute agg function
 	BOOL m_hash_agg_capable;
 
+	BOOL m_is_final_func_volatile;
+
 	// private copy ctor
 	CParseHandlerMDGPDBAgg(const CParseHandlerMDGPDBAgg &);
 
