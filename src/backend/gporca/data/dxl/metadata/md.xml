@@ -1398,6 +1398,9 @@
     <dxl:GPDBFunc Mdid="0.274.1.0" Name="timeofday" ReturnsSet="false" Stability="Volatile" DataAccess="NoSQL" IsStrict="true">
       <dxl:ResultType Mdid="0.25.1.0"/>
     </dxl:GPDBFunc>
+    <dxl:GPDBFunc Mdid="0.2026.1.0" Name="pg_backend_pid" ReturnsSet="false" Stability="Stable" DataAccess="NoSQL" IsStrict="true">
+      <dxl:ResultType Mdid="0.23.1.0"/>
+    </dxl:GPDBFunc>
     <dxl:GPDBFunc Mdid="0.7000.1.0" Name="row_number" ReturnsSet="false" Stability="Immutable" DataAccess="NoSQL" IsStrict="true">
       <dxl:ResultType Mdid="0.1700.1.0"/>
     </dxl:GPDBFunc>

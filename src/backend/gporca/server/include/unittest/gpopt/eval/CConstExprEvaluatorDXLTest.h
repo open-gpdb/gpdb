@@ -21,6 +21,7 @@
 #include "gpos/base.h"
 
 #include "gpopt/eval/IConstDXLNodeEvaluator.h"
+#include "naucrates/dxl/gpdb_types.h"
 
 // forward decl
 namespace gpdxl
@@ -34,6 +35,7 @@ using namespace gpos;
 
 // forward decl
 class CMDAccessor;
+class CExpression;
 
 //---------------------------------------------------------------------------
 //	@class:
@@ -88,6 +90,10 @@ private:
 	// value  which the dummy constant evaluator should produce
 	static const INT m_iDefaultEvalValue;
 
+	static void AssertEvaluatesToDefault(CMemoryPool *mp, CMDAccessor *md_accessor,
+										 CExpression *expr);
+	static GPOS_RESULT EvaluateColumnFreeFunction(OID func_oid);
+
 public:
 	// run unittests
 	static GPOS_RESULT EresUnittest();
@@ -100,6 +106,13 @@ public:
 
 	// test that evaluation fails for a scalar with variables
 	static GPOS_RESULT EresUnittest_ScalarContainingVariables();
+
+	static GPOS_RESULT EresUnittest_ConstantComparison();
+	// test that an immutable non-binary cast of a constant can be evaluated
+	static GPOS_RESULT EresUnittest_ComparisonWithImmutableCast();
+	static GPOS_RESULT EresUnittest_ImmutableConstant();
+	static GPOS_RESULT EresUnittest_StableFunction();
+	static GPOS_RESULT EresUnittest_VolatileFunction();
 };
 }  // namespace gpopt
 
