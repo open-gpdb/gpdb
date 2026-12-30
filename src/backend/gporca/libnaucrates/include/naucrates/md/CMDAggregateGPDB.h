@@ -63,6 +63,8 @@ class CMDAggregateGPDB : public IMDAggregate
 	// is aggregate hash capable
 	BOOL m_hash_agg_capable;
 
+	BOOL m_is_final_func_volatile;
+
 	// private copy ctor
 	CMDAggregateGPDB(const CMDAggregateGPDB &);
 
@@ -71,7 +73,8 @@ public:
 	CMDAggregateGPDB(CMemoryPool *mp, IMDId *mdid, CMDName *mdname,
 					 IMDId *result_type_mdid,
 					 IMDId *intermediate_result_type_mdid, BOOL is_ordered_agg,
-					 BOOL is_splittable, BOOL is_hash_agg_capable);
+					 BOOL is_splittable, BOOL is_hash_agg_capable,
+					 BOOL is_final_func_volatile = false);
 
 	//dtor
 	~CMDAggregateGPDB();
@@ -117,6 +120,12 @@ public:
 	IsHashAggCapable() const
 	{
 		return m_hash_agg_capable;
+	}
+
+	virtual BOOL
+	IsFinalFuncVolatile() const
+	{
+		return m_is_final_func_volatile;
 	}
 
 #ifdef GPOS_DEBUG
